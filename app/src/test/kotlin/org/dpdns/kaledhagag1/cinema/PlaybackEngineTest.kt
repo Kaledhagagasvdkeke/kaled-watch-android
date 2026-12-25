@@ -4,6 +4,7 @@ import org.dpdns.kaledhagag1.cinema.player.AvSyncMonitor
 import org.dpdns.kaledhagag1.cinema.player.ChunkedRangeDataSource
 import org.dpdns.kaledhagag1.cinema.player.DecoderMode
 import org.dpdns.kaledhagag1.cinema.player.SyncAction
+import org.dpdns.kaledhagag1.cinema.player.SyncOffsetVideoRenderer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -115,5 +116,55 @@ class PlaybackEngineTest {
   fun chunkedDataSource_headerLookupIsCaseInsensitive() {
     val headers = mapOf("content-range" to listOf("bytes 0-25165823/1692103619"))
     assertEquals("bytes 0-25165823/1692103619", ChunkedRangeDataSource.findHeaderIgnoreCase(headers, "Content-Range"))
+  }
+
+  @Test
+  fun syncOffsetVideoRenderer_computesClampedAdjustedPositionsAndLabels() {
+    // Positive offset delays audio relative to video (video plays ahead by +1.5s to match early audio).
+    assertEquals(11_500_000L, SyncOffsetVideoRenderer.computeAdjustedVideoPositionUs(10_000_000L, 1_500_000L))
+    // Negative offset advances audio relative to video (video waits by 1.5s), clamped safely at 0.
+    assertEquals(8_500_000L, SyncOffsetVideoRenderer.computeAdjustedVideoPositionUs(10_000_000L, -1_500_000L))
+    assertEquals(0L, SyncOffsetVideoRenderer.computeAdjustedVideoPositionUs(500_000L, -2_000_000L))
+    assertEquals(10_000L, SyncOffsetVideoRenderer.clampOffsetMs(25_000L))
+    assertEquals(-10_000L, SyncOffsetVideoRenderer.clampOffsetMs(-25_000L))
+    assertEquals("0.0 ث", SyncOffsetVideoRenderer.formatOffsetArabic(0L))
+    assertEquals("+1.5 ث", SyncOffsetVideoRenderer.formatOffsetArabic(1_500L))
+    assertEquals("-0.5 ث", SyncOffsetVideoRenderer.formatOffsetArabic(-500L))
+  }
+
+  @Test
+  fun avSyncMonitor_respectsUserPerSeriesAudioOffset() {
+    val mon = AvSyncMonitor()
+    mon.resetForNewMedia(nowElapsedMs = 0L)
+
+    // User delayed audio by +1500ms -> video intentionally plays at audioPos + 1500ms (11.5s while audio is 10.0s).
+    mon.injectTelemetryForTest(videoPtsMs = 11_500L, frameElapsedMs = 10_000L, frames = 240, decoderName = "c2.android.avc.decoder", codecs = "avc1.640033")
+    assertEquals(
+      SyncAction.NONE,
+      mon.evaluate(
+        audioPosMs = 10_000L,
+        isPlaying = true,
+        isReady = true,
+        decoderMode = DecoderMode.AUTO,
+        alreadySwitchedThisMedia = true,
+        userAudioDelayMs = 1_500L,
+        nowElapsedMs = 10_000L,
+      ),
+    )
+
+    // If video still lags 900ms behind the user's target offset (10.6s instead of 11.5s), micro-resync triggers!
+    mon.injectTelemetryForTest(videoPtsMs = 10_600L, frameElapsedMs = 10_500L, frames = 250, decoderName = "c2.android.avc.decoder", codecs = "avc1.640033")
+    assertEquals(
+      SyncAction.MICRO_RESYNC,
+      mon.evaluate(
+        audioPosMs = 10_000L,
+        isPlaying = true,
+        isReady = true,
+        decoderMode = DecoderMode.AUTO,
+        alreadySwitchedThisMedia = true,
+        userAudioDelayMs = 1_500L,
+        nowElapsedMs = 10_500L,
+      ),
+    )
   }
 }

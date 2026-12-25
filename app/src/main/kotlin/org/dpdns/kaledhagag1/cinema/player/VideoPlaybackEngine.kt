@@ -3,6 +3,7 @@ package org.dpdns.kaledhagag1.cinema.player
 import android.content.Context
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Handler
 import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -18,15 +19,19 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import okhttp3.OkHttpClient
 import org.dpdns.kaledhagag1.cinema.data.CinemaApi
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -384,6 +389,7 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
     isReady: Boolean,
     decoderMode: DecoderMode,
     alreadySwitchedThisMedia: Boolean,
+    userAudioDelayMs: Long = 0L,
     nowElapsedMs: Long = SystemClock.elapsedRealtime(),
   ): SyncAction {
     if (!isPlaying || !isReady) {
@@ -433,9 +439,10 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
       return SyncAction.SWITCH_TO_HARDWARE
     }
 
-    // 1. Live video-behind-audio clock drift (positive = audio ahead of picture).
+    // 1. Live video-behind-audio clock drift relative to user's target offset (positive = audio ahead of picture).
+    val expectedVideoMs = (audioPosMs + userAudioDelayMs).coerceAtLeast(0L)
     val driftMs = if (videoUs != C.TIME_UNSET && frames >= 8L) {
-      audioPosMs - (videoUs / 1000L)
+      expectedVideoMs - (videoUs / 1000L)
     } else {
       0L
     }
@@ -528,6 +535,90 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
   }
 }
 
+/**
+ * Custom [MediaCodecVideoRenderer] supporting instant, zero-glitch live Audio/Video sync shifting.
+ *
+ * Positive [audioDelayUsProvider] values delay audio relative to video (advancing video rendering
+ * to fix streams where audio plays ahead of picture); negative values advance audio relative to video.
+ */
+@UnstableApi
+class SyncOffsetVideoRenderer(
+  context: Context,
+  codecAdapterFactory: MediaCodecAdapter.Factory,
+  mediaCodecSelector: MediaCodecSelector,
+  allowedJoiningTimeMs: Long,
+  enableDecoderFallback: Boolean,
+  eventHandler: Handler,
+  eventListener: VideoRendererEventListener,
+  maxDroppedFramesToNotify: Int,
+  private val audioDelayUsProvider: () -> Long,
+) : MediaCodecVideoRenderer(
+  context,
+  codecAdapterFactory,
+  mediaCodecSelector,
+  allowedJoiningTimeMs,
+  enableDecoderFallback,
+  eventHandler,
+  eventListener,
+  maxDroppedFramesToNotify,
+) {
+  override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+    val adjusted = computeAdjustedVideoPositionUs(positionUs, audioDelayUsProvider())
+    super.render(adjusted, elapsedRealtimeUs)
+  }
+
+  companion object {
+    const val MIN_OFFSET_MS = -10_000L
+    const val MAX_OFFSET_MS = 10_000L
+
+    fun clampOffsetMs(offsetMs: Long): Long = offsetMs.coerceIn(MIN_OFFSET_MS, MAX_OFFSET_MS)
+
+    fun computeAdjustedVideoPositionUs(positionUs: Long, audioDelayUs: Long): Long {
+      if (audioDelayUs == 0L) return positionUs
+      return (positionUs + audioDelayUs).coerceAtLeast(0L)
+    }
+
+    fun formatOffsetArabic(offsetMs: Long): String {
+      val clamped = clampOffsetMs(offsetMs)
+      if (clamped == 0L) return "0.0 ث"
+      val sec = clamped / 1000.0
+      val sign = if (clamped > 0L) "+" else ""
+      return String.format(Locale.US, "%s%.1f ث", sign, sec)
+    }
+  }
+}
+
+@UnstableApi
+private class SyncOffsetRenderersFactory(
+  context: Context,
+  private val audioDelayUsProvider: () -> Long,
+) : DefaultRenderersFactory(context) {
+  override fun buildVideoRenderers(
+    context: Context,
+    extensionRendererMode: Int,
+    mediaCodecSelector: MediaCodecSelector,
+    enableDecoderFallback: Boolean,
+    eventHandler: Handler,
+    eventListener: VideoRendererEventListener,
+    allowedVideoJoiningTimeMs: Long,
+    out: ArrayList<Renderer>,
+  ) {
+    out.add(
+      SyncOffsetVideoRenderer(
+        context = context,
+        codecAdapterFactory = codecAdapterFactory,
+        mediaCodecSelector = mediaCodecSelector,
+        allowedJoiningTimeMs = allowedVideoJoiningTimeMs,
+        enableDecoderFallback = enableDecoderFallback,
+        eventHandler = eventHandler,
+        eventListener = eventListener,
+        maxDroppedFramesToNotify = MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+        audioDelayUsProvider = audioDelayUsProvider,
+      ),
+    )
+  }
+}
+
 @UnstableApi
 object CinemaExoPlayerFactory {
 
@@ -544,6 +635,7 @@ object CinemaExoPlayerFactory {
     okHttp: OkHttpClient,
     mode: DecoderMode,
     forceSoftware: Boolean = false,
+    audioDelayUsProvider: () -> Long = { 0L },
   ): ExoPlayer {
     val useSoftwareVideo = forceSoftware ||
       mode == DecoderMode.SOFTWARE ||
@@ -569,7 +661,7 @@ object CinemaExoPlayerFactory {
       }
     }
 
-    val renderersFactory = DefaultRenderersFactory(context)
+    val renderersFactory = SyncOffsetRenderersFactory(context, audioDelayUsProvider)
       .forceEnableMediaCodecAsynchronousQueueing()
       .setEnableDecoderFallback(true)
       .setAllowedVideoJoiningTimeMs(5_000L)

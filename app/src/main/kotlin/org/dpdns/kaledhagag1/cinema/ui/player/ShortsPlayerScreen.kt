@@ -124,7 +124,10 @@ import org.dpdns.kaledhagag1.cinema.player.CinemaExoPlayerFactory
 import org.dpdns.kaledhagag1.cinema.player.DecoderMode
 import org.dpdns.kaledhagag1.cinema.player.SyncAction
 import org.dpdns.kaledhagag1.cinema.player.SyncDiagnostics
+import org.dpdns.kaledhagag1.cinema.player.SyncOffsetVideoRenderer
 import org.dpdns.kaledhagag1.cinema.ui.CinemaViewModel
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToLong
 import org.dpdns.kaledhagag1.cinema.ui.home.BadgePill
 import org.dpdns.kaledhagag1.cinema.ui.theme.BorderGold
 import org.dpdns.kaledhagag1.cinema.ui.theme.BorderSubtle
@@ -178,10 +181,20 @@ fun ShortsPlayerScreen(
   val currentItem = playlist[pagerState.settledPage.coerceIn(playlist.indices)]
 
   val syncMonitor = remember { AvSyncMonitor() }
+  val audioDelayUsAtom = remember { AtomicLong(0L) }
   var forceSoftwareForSession by remember { mutableStateOf(CinemaExoPlayerFactory.sessionPreferSoftware) }
   var alreadySwitchedThisMedia by remember { mutableStateOf(false) }
   var pendingSeekAfterReloadMs by remember { mutableLongStateOf(0L) }
   var syncDiagnostics by remember { mutableStateOf(SyncDiagnostics()) }
+  var showSyncBar by remember { mutableStateOf(false) }
+
+  val savedOffsetMs = uiState.audioOffsetsMs[currentItem.id] ?: 0L
+  var localAudioOffsetMs by remember(currentItem.id) { mutableLongStateOf(savedOffsetMs) }
+
+  LaunchedEffect(currentItem.id, savedOffsetMs) {
+    localAudioOffsetMs = savedOffsetMs
+    audioDelayUsAtom.set(savedOffsetMs * 1000L)
+  }
 
   // Recreates cleanly if the user switches decoder mode or auto-sync upgrades HW -> SW on High@L5.1 lag.
   val exoPlayer = remember(context, uiState.decoderMode, forceSoftwareForSession) {
@@ -190,6 +203,7 @@ fun ShortsPlayerScreen(
       okHttp = app.api.okHttp,
       mode = uiState.decoderMode,
       forceSoftware = forceSoftwareForSession && uiState.decoderMode == DecoderMode.AUTO,
+      audioDelayUsProvider = { audioDelayUsAtom.get() },
     )
   }
 
@@ -363,6 +377,18 @@ fun ShortsPlayerScreen(
     if (!silent) showToast("تمت مزامنة الصوت والصورة")
   }
 
+  fun updateSeriesAudioOffset(nextMs: Long, persist: Boolean = true) {
+    // Round cleanly to 100ms steps and clamp to [-10s, +10s].
+    val rounded = ((nextMs / 100.0).roundToLong() * 100L)
+    val clamped = SyncOffsetVideoRenderer.clampOffsetMs(rounded)
+    localAudioOffsetMs = clamped
+    audioDelayUsAtom.set(clamped * 1000L)
+    syncMonitor.markSeekOrTransition()
+    if (persist) {
+      viewModel.setAudioOffsetMs(currentItem.id, clamped)
+    }
+  }
+
   // Periodic position poll, live A/V drift watchdog (350ms), and watch history persistence (~5s).
   LaunchedEffect(exoPlayer, currentItem.id, uiState.decoderMode) {
     var ticks = 0
@@ -381,6 +407,7 @@ fun ShortsPlayerScreen(
           isReady = exoPlayer.playbackState == Player.STATE_READY,
           decoderMode = uiState.decoderMode,
           alreadySwitchedThisMedia = alreadySwitchedThisMedia,
+          userAudioDelayMs = audioDelayUsAtom.get() / 1000L,
         )
         when (action) {
           SyncAction.MICRO_RESYNC -> {
@@ -919,7 +946,16 @@ fun ShortsPlayerScreen(
               if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
             }
             QuickChip("+10ث") { seekRelative(10_000L) }
-            QuickChip("مزامنة") { resyncAudioVideoNow(silent = false) }
+            QuickChip(
+              label = if (localAudioOffsetMs != 0L) {
+                "تزامن ${SyncOffsetVideoRenderer.formatOffsetArabic(localAudioOffsetMs)}"
+              } else {
+                "مزامنة"
+              },
+              highlighted = showSyncBar || localAudioOffsetMs != 0L,
+            ) {
+              showSyncBar = !showSyncBar
+            }
             Spacer(Modifier.weight(1f))
             Text(
               text = "${ArabicTextUtils.formatTimeMs(positionMs)} / ${ArabicTextUtils.formatTimeMs(durationMs)}",
@@ -928,6 +964,22 @@ fun ShortsPlayerScreen(
               fontWeight = FontWeight.Bold,
             )
           }
+        }
+
+        // Live non-blocking Audio/Video Sync Offset panel (works in real time without pausing video).
+        if (showSyncBar) {
+          LiveAudioSyncCard(
+            offsetMs = localAudioOffsetMs,
+            onStepMs = { delta -> updateSeriesAudioOffset(localAudioOffsetMs + delta, persist = true) },
+            onSliderChange = { ms -> updateSeriesAudioOffset(ms, persist = false) },
+            onSliderFinished = { viewModel.setAudioOffsetMs(currentItem.id, localAudioOffsetMs) },
+            onReset = {
+              updateSeriesAudioOffset(0L, persist = true)
+              showToast("تمت إعادة التوقيت إلى 0.0 ث")
+            },
+            onResyncFlush = { resyncAudioVideoNow(silent = false) },
+            onClose = { showSyncBar = false },
+          )
         }
 
         // Razor-thin gold scrubber bar.
@@ -1042,13 +1094,22 @@ fun ShortsPlayerScreen(
               }
               OutlinedButton(
                 onClick = {
-                  resyncAudioVideoNow(silent = false)
                   showMoreSheet = false
+                  showSyncBar = true
                 },
                 border = BorderStroke(1.dp, BorderGold),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
               ) {
-                Text("مزامنة الآن", color = GoldStrong, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(
+                  text = if (localAudioOffsetMs != 0L) {
+                    "توقيت ${SyncOffsetVideoRenderer.formatOffsetArabic(localAudioOffsetMs)}"
+                  } else {
+                    "ضبط التوقيت"
+                  },
+                  color = GoldStrong,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold,
+                )
               }
             }
 
@@ -1313,18 +1374,132 @@ private fun ShortsRailButton(
 }
 
 @Composable
-private fun QuickChip(label: String, onClick: () -> Unit) {
+private fun LiveAudioSyncCard(
+  offsetMs: Long,
+  onStepMs: (Long) -> Unit,
+  onSliderChange: (Long) -> Unit,
+  onSliderFinished: () -> Unit,
+  onReset: () -> Unit,
+  onResyncFlush: () -> Unit,
+  onClose: () -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(14.dp),
+    color = Color(0xE60B0E16),
+    border = BorderStroke(1.dp, BorderGold),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "ضبط توقيت الصوت (${SyncOffsetVideoRenderer.formatOffsetArabic(offsetMs)})",
+            color = GoldStrong,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.ExtraBold,
+          )
+          Text(
+            text = "الصوت سابق الصورة؟ اضغط (+) لتأخير الصوت — يُحفظ تلقائياً لهذا المسلسل",
+            color = TextMuted,
+            fontSize = 10.sp,
+          )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          QuickChip("إنعاش") { onResyncFlush() }
+          QuickChip("تم", highlighted = true) { onClose() }
+        }
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        SyncStepButton("-0.5ث", Modifier.weight(1f)) { onStepMs(-500L) }
+        SyncStepButton("-0.1ث", Modifier.weight(1f)) { onStepMs(-100L) }
+        Surface(
+          onClick = onReset,
+          shape = RoundedCornerShape(9.dp),
+          color = if (offsetMs == 0L) ObsidianSurfaceHigh else GoldPrimary,
+          border = BorderStroke(1.dp, if (offsetMs == 0L) BorderSubtle else GoldStrong),
+          modifier = Modifier.weight(1.1f),
+        ) {
+          Text(
+            text = if (offsetMs == 0L) "0.0 ث" else "تصفير",
+            color = if (offsetMs == 0L) TextMuted else GoldInk,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.ExtraBold,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(vertical = 7.dp),
+          )
+        }
+        SyncStepButton("+0.1ث", Modifier.weight(1f), accent = true) { onStepMs(100L) }
+        SyncStepButton("+0.5ث", Modifier.weight(1f), accent = true) { onStepMs(500L) }
+      }
+
+      Slider(
+        value = offsetMs.toFloat(),
+        onValueChange = { onSliderChange(it.roundToLong()) },
+        onValueChangeFinished = onSliderFinished,
+        valueRange = SyncOffsetVideoRenderer.MIN_OFFSET_MS.toFloat()..SyncOffsetVideoRenderer.MAX_OFFSET_MS.toFloat(),
+        colors = SliderDefaults.colors(
+          thumbColor = GoldStrong,
+          activeTrackColor = GoldPrimary,
+          inactiveTrackColor = Color(0x44FFFFFF),
+        ),
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(24.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun SyncStepButton(
+  label: String,
+  modifier: Modifier = Modifier,
+  accent: Boolean = false,
+  onClick: () -> Unit,
+) {
   Surface(
     onClick = onClick,
-    color = Color(0xBA0C1018),
-    border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+    shape = RoundedCornerShape(9.dp),
+    color = if (accent) Color(0x2EE6B84C) else ObsidianElevated,
+    border = BorderStroke(1.dp, if (accent) BorderGold else BorderSubtle),
+    modifier = modifier,
+  ) {
+    Text(
+      text = label,
+      color = if (accent) GoldStrong else TextPrimary,
+      fontSize = 11.sp,
+      fontWeight = FontWeight.ExtraBold,
+      textAlign = TextAlign.Center,
+      modifier = Modifier.padding(vertical = 7.dp),
+    )
+  }
+}
+
+@Composable
+private fun QuickChip(label: String, highlighted: Boolean = false, onClick: () -> Unit) {
+  Surface(
+    onClick = onClick,
+    color = if (highlighted) GoldPrimary else Color(0xBA0C1018),
+    border = BorderStroke(1.dp, if (highlighted) GoldStrong else Color(0x33FFFFFF)),
     shape = RoundedCornerShape(999.dp),
   ) {
     Text(
       text = label,
-      color = Color.White,
+      color = if (highlighted) GoldInk else Color.White,
       fontSize = 11.sp,
-      fontWeight = FontWeight.Bold,
+      fontWeight = if (highlighted) FontWeight.ExtraBold else FontWeight.Bold,
       modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
     )
   }

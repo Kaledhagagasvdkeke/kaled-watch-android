@@ -12,6 +12,7 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
 import org.dpdns.kaledhagag1.cinema.player.DecoderMode
+import org.dpdns.kaledhagag1.cinema.player.SyncOffsetVideoRenderer
 
 private val Context.cinemaDataStore by preferencesDataStore(name = "kaled_cinema_prefs")
 
@@ -22,14 +23,22 @@ class UserPrefsRepository(private val context: Context) {
   private val historyKey = stringPreferencesKey("history_json_v1")
   private val epOverrideKey = stringPreferencesKey("ep_overrides_json_v1")
   private val decoderModeKey = stringPreferencesKey("decoder_mode_v1")
+  private val audioOffsetsKey = stringPreferencesKey("audio_offsets_json_v1")
 
   private val historySerializer = MapSerializer(String.serializer(), WatchProgress.serializer())
   private val epSerializer = MapSerializer(String.serializer(), Int.serializer())
+  private val offsetSerializer = MapSerializer(String.serializer(), Long.serializer())
 
   val favorites: Flow<Set<String>> = context.cinemaDataStore.data.map { it[favKey].orEmpty() }
 
   val decoderMode: Flow<DecoderMode> = context.cinemaDataStore.data.map { prefs ->
     DecoderMode.fromCode(prefs[decoderModeKey])
+  }
+
+  val audioOffsetsMs: Flow<Map<String, Long>> = context.cinemaDataStore.data.map { prefs ->
+    val raw = prefs[audioOffsetsKey].orEmpty()
+    if (raw.isBlank()) emptyMap()
+    else runCatching { json.decodeFromString(offsetSerializer, raw) }.getOrDefault(emptyMap())
   }
 
   val watchHistory: Flow<Map<String, WatchProgress>> = context.cinemaDataStore.data.map { prefs ->
@@ -101,6 +110,22 @@ class UserPrefsRepository(private val context: Context) {
   suspend fun setDecoderMode(mode: DecoderMode) {
     context.cinemaDataStore.edit { prefs ->
       prefs[decoderModeKey] = mode.code
+    }
+  }
+
+  suspend fun setAudioOffsetMs(seriesId: String, offsetMs: Long) {
+    val clamped = SyncOffsetVideoRenderer.clampOffsetMs(offsetMs)
+    context.cinemaDataStore.edit { prefs ->
+      val raw = prefs[audioOffsetsKey].orEmpty()
+      val map = runCatching { json.decodeFromString(offsetSerializer, raw) }
+        .getOrDefault(emptyMap())
+        .toMutableMap()
+      if (clamped == 0L) {
+        map.remove(seriesId)
+      } else {
+        map[seriesId] = clamped
+      }
+      prefs[audioOffsetsKey] = json.encodeToString(offsetSerializer, map)
     }
   }
 }

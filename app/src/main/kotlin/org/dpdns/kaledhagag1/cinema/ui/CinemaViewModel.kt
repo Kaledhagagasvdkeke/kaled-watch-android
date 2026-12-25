@@ -43,6 +43,7 @@ data class CinemaUiState(
   val favorites: Set<String> = emptySet(),
   val history: Map<String, WatchProgress> = emptyMap(),
   val episodeOverrides: Map<String, Int> = emptyMap(),
+  val audioOffsetsMs: Map<String, Long> = emptyMap(),
   val decoderMode: DecoderMode = DecoderMode.AUTO,
   val catalogSource: String = "",
 )
@@ -70,16 +71,36 @@ class CinemaViewModel(
 
   private fun observeUserPrefs() {
     viewModelScope.launch {
-      combine(prefs.favorites, prefs.watchHistory, prefs.episodeOverrides, prefs.decoderMode) { favs, hist, eps, dec ->
-        Quad(favs, hist, eps, dec)
-      }.collect { (favs, hist, eps, dec) ->
-        _uiState.update { it.copy(favorites = favs, history = hist, episodeOverrides = eps, decoderMode = dec) }
+      combine(
+        prefs.favorites,
+        prefs.watchHistory,
+        prefs.episodeOverrides,
+        prefs.decoderMode,
+        prefs.audioOffsetsMs,
+      ) { favs, hist, eps, dec, offsets ->
+        PrefsSnapshot(favs, hist, eps, dec, offsets)
+      }.collect { snap ->
+        _uiState.update {
+          it.copy(
+            favorites = snap.favs,
+            history = snap.hist,
+            episodeOverrides = snap.eps,
+            decoderMode = snap.dec,
+            audioOffsetsMs = snap.offsets,
+          )
+        }
         recomputeDerivedLists()
       }
     }
   }
 
-  private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+  private data class PrefsSnapshot(
+    val favs: Set<String>,
+    val hist: Map<String, WatchProgress>,
+    val eps: Map<String, Int>,
+    val dec: DecoderMode,
+    val offsets: Map<String, Long>,
+  )
 
   private fun bootstrapCatalog() {
     viewModelScope.launch {
@@ -255,6 +276,12 @@ class CinemaViewModel(
     viewModelScope.launch {
       prefs.setDecoderMode(mode)
       _toastEvents.tryEmit("وضع معالجة الفيديو: ${mode.label}")
+    }
+  }
+
+  fun setAudioOffsetMs(seriesId: String, offsetMs: Long) {
+    viewModelScope.launch {
+      prefs.setAudioOffsetMs(seriesId, offsetMs)
     }
   }
 
