@@ -101,7 +101,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -109,10 +108,6 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -124,6 +119,11 @@ import org.dpdns.kaledhagag1.cinema.data.ArabicTextUtils
 import org.dpdns.kaledhagag1.cinema.data.CinemaApi
 import org.dpdns.kaledhagag1.cinema.data.EpisodeSlot
 import org.dpdns.kaledhagag1.cinema.data.SeriesItem
+import org.dpdns.kaledhagag1.cinema.player.AvSyncMonitor
+import org.dpdns.kaledhagag1.cinema.player.CinemaExoPlayerFactory
+import org.dpdns.kaledhagag1.cinema.player.DecoderMode
+import org.dpdns.kaledhagag1.cinema.player.SyncAction
+import org.dpdns.kaledhagag1.cinema.player.SyncDiagnostics
 import org.dpdns.kaledhagag1.cinema.ui.CinemaViewModel
 import org.dpdns.kaledhagag1.cinema.ui.home.BadgePill
 import org.dpdns.kaledhagag1.cinema.ui.theme.BorderGold
@@ -177,33 +177,26 @@ fun ShortsPlayerScreen(
   val pagerState = rememberPagerState(initialPage = startIndex, pageCount = { playlist.size })
   val currentItem = playlist[pagerState.settledPage.coerceIn(playlist.indices)]
 
-  // Single hardware-backed ExoPlayer shared cleanly across settled pages (prevents codec exhaustion).
-  val exoPlayer = remember(context) {
-    val dataSourceFactory = OkHttpDataSource.Factory(app.api.okHttp)
-      .setUserAgent("KaledCinemaAndroid/1.0")
-    val loadControl = DefaultLoadControl.Builder()
-      .setBufferDurationsMs(25_000, 90_000, 2_000, 4_000)
-      .build()
-    ExoPlayer.Builder(context)
-      .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-      .setLoadControl(loadControl)
-      .setAudioAttributes(
-        AudioAttributes.Builder()
-          .setUsage(C.USAGE_MEDIA)
-          .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-          .build(),
-        /* handleAudioFocus = */ true,
-      )
-      .setHandleAudioBecomingNoisy(true)
-      .build()
-      .apply {
-        playWhenReady = true
-        repeatMode = Player.REPEAT_MODE_OFF
-      }
+  val syncMonitor = remember { AvSyncMonitor() }
+  var forceSoftwareForSession by remember { mutableStateOf(CinemaExoPlayerFactory.sessionPreferSoftware) }
+  var alreadySwitchedThisMedia by remember { mutableStateOf(false) }
+  var pendingSeekAfterReloadMs by remember { mutableLongStateOf(0L) }
+  var syncDiagnostics by remember { mutableStateOf(SyncDiagnostics()) }
+
+  // Recreates cleanly if the user switches decoder mode or auto-sync upgrades HW -> SW on High@L5.1 lag.
+  val exoPlayer = remember(context, uiState.decoderMode, forceSoftwareForSession) {
+    CinemaExoPlayerFactory.create(
+      context = context,
+      okHttp = app.api.okHttp,
+      mode = uiState.decoderMode,
+      forceSoftware = forceSoftwareForSession && uiState.decoderMode == DecoderMode.AUTO,
+    )
   }
 
   var isPlaying by remember { mutableStateOf(true) }
   var isBuffering by remember { mutableStateOf(true) }
+  var scrubbing by remember { mutableStateOf(false) }
+  var scrubFraction by remember { mutableFloatStateOf(0f) }
   var playerError by remember { mutableStateOf<String?>(null) }
   var positionMs by remember { mutableLongStateOf(0L) }
   var durationMs by remember { mutableLongStateOf(0L) }
@@ -224,7 +217,7 @@ fun ShortsPlayerScreen(
 
   val currentSpeed = if (isHoldingTurbo) 2.0f else SPEED_STEPS[speedIndex]
 
-  // Player listener & cleanup.
+  // Player listener, A/V sync telemetry hooks, and lifecycle cleanup.
   DisposableEffect(exoPlayer) {
     val listener = object : Player.Listener {
       override fun onIsPlayingChanged(playing: Boolean) {
@@ -242,6 +235,7 @@ fun ShortsPlayerScreen(
       override fun onPlayerError(error: PlaybackException) {
         if (!useFallbackOrigin) {
           // Automatic transparent fallback to pages.dev origin on network hiccup.
+          pendingSeekAfterReloadMs = exoPlayer.currentPosition.coerceAtLeast(0L)
           useFallbackOrigin = true
           retryTrigger++
         } else {
@@ -251,12 +245,16 @@ fun ShortsPlayerScreen(
       }
     }
     exoPlayer.addListener(listener)
+    exoPlayer.addAnalyticsListener(syncMonitor)
+    exoPlayer.setVideoFrameMetadataListener(syncMonitor)
     onDispose {
       val pos = exoPlayer.currentPosition
       val dur = exoPlayer.duration
       if (pos > 5_000L && dur > 0L) {
         viewModel.saveProgress(currentItem.id, pos, dur)
       }
+      exoPlayer.clearVideoFrameMetadataListener(syncMonitor)
+      exoPlayer.removeAnalyticsListener(syncMonitor)
       exoPlayer.removeListener(listener)
       exoPlayer.release()
     }
@@ -278,12 +276,20 @@ fun ShortsPlayerScreen(
     onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
   }
 
-  // Load new media whenever the settled pager page or retry trigger changes.
-  LaunchedEffect(currentItem.id, retryTrigger) {
+  LaunchedEffect(currentItem.id) {
+    alreadySwitchedThisMedia = false
+  }
+
+  // Load new media whenever the settled pager page, player instance (decoder switch), or retry changes.
+  LaunchedEffect(exoPlayer, currentItem.id, retryTrigger) {
     playerError = null
     isBuffering = true
-    positionMs = 0L
-    durationMs = 0L
+    val resumeAtMs = pendingSeekAfterReloadMs.coerceAtLeast(0L)
+    pendingSeekAfterReloadMs = 0L
+    positionMs = resumeAtMs
+    if (resumeAtMs == 0L) durationMs = 0L
+    syncMonitor.resetForNewMedia()
+
     val origin = if (useFallbackOrigin) CinemaApi.FALLBACK_ORIGIN else CinemaApi.PRIMARY_ORIGIN
     val builder = MediaItem.Builder()
       .setMediaId(currentItem.id)
@@ -301,7 +307,11 @@ fun ShortsPlayerScreen(
       builder.setSubtitleConfigurations(listOf(subConfig))
     }
 
-    exoPlayer.setMediaItem(builder.build())
+    if (resumeAtMs > 0L) {
+      exoPlayer.setMediaItem(builder.build(), resumeAtMs)
+    } else {
+      exoPlayer.setMediaItem(builder.build())
+    }
     exoPlayer.volume = if (isMuted) 0f else 1f
     exoPlayer.playbackParameters = PlaybackParameters(SPEED_STEPS[speedIndex])
     exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -311,50 +321,103 @@ fun ShortsPlayerScreen(
     exoPlayer.prepare()
     exoPlayer.playWhenReady = true
 
-    val saved = uiState.history[currentItem.id]
-    showResumePromptMs = if (saved != null && saved.positionMs > 15_000L &&
-      (saved.durationMs <= 0L || saved.positionMs < saved.durationMs - 20_000L)
-    ) {
-      saved.positionMs
+    if (resumeAtMs > 0L) {
+      showResumePromptMs = 0L
     } else {
-      0L
+      val saved = uiState.history[currentItem.id]
+      showResumePromptMs = if (saved != null && saved.positionMs > 15_000L &&
+        (saved.durationMs <= 0L || saved.positionMs < saved.durationMs - 20_000L)
+      ) {
+        saved.positionMs
+      } else {
+        0L
+      }
     }
   }
 
   // Apply speed & mute updates reactively.
-  LaunchedEffect(currentSpeed) {
+  LaunchedEffect(exoPlayer, currentSpeed) {
     exoPlayer.playbackParameters = PlaybackParameters(currentSpeed)
+    syncMonitor.markSeekOrTransition()
   }
-  LaunchedEffect(isMuted) {
+  LaunchedEffect(exoPlayer, isMuted) {
     exoPlayer.volume = if (isMuted) 0f else 1f
   }
-  LaunchedEffect(captionsEnabled) {
+  LaunchedEffect(exoPlayer, captionsEnabled) {
     exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
       .buildUpon()
       .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !captionsEnabled)
       .build()
   }
 
-  // Periodic position poll + watch history persistence every 5 seconds.
-  LaunchedEffect(currentItem.id) {
+  fun showToast(text: String) {
+    seekToastText = text
+    seekToastNonce++
+  }
+
+  fun resyncAudioVideoNow(silent: Boolean = false) {
+    val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
+    val target = (cur - 80L).coerceAtLeast(0L)
+    syncMonitor.markSeekOrTransition()
+    exoPlayer.seekTo(target)
+    if (!silent) showToast("تمت مزامنة الصوت والصورة")
+  }
+
+  // Periodic position poll, live A/V drift watchdog (350ms), and watch history persistence (~5s).
+  LaunchedEffect(exoPlayer, currentItem.id, uiState.decoderMode) {
     var ticks = 0
     while (true) {
       val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
       val dur = exoPlayer.duration.coerceAtLeast(0L)
       positionMs = pos
       if (dur > 0L) durationMs = dur
+
+      syncDiagnostics = syncMonitor.diagnostics(pos)
+
+      if (!scrubbing && playerError == null) {
+        val action = syncMonitor.evaluate(
+          audioPosMs = pos,
+          isPlaying = exoPlayer.isPlaying,
+          isReady = exoPlayer.playbackState == Player.STATE_READY,
+          decoderMode = uiState.decoderMode,
+          alreadySwitchedThisMedia = alreadySwitchedThisMedia,
+        )
+        when (action) {
+          SyncAction.MICRO_RESYNC -> {
+            resyncAudioVideoNow(silent = true)
+            showToast("تم ضبط تزامن الصورة تلقائياً")
+          }
+          SyncAction.SWITCH_TO_SOFTWARE -> {
+            alreadySwitchedThisMedia = true
+            CinemaExoPlayerFactory.sessionPreferSoftware = true
+            pendingSeekAfterReloadMs = pos
+            forceSoftwareForSession = true
+            showToast("تم التبديل لوضع المزامنة الدقيقة (SW)")
+          }
+          SyncAction.SWITCH_TO_HARDWARE -> {
+            alreadySwitchedThisMedia = true
+            CinemaExoPlayerFactory.sessionPreferSoftware = false
+            pendingSeekAfterReloadMs = pos
+            forceSoftwareForSession = false
+            showToast("تم التبديل لمعالج الهاردوير (HW)")
+          }
+          SyncAction.NONE -> Unit
+        }
+      }
+
       ticks++
-      if (ticks % 10 == 0 && pos > 5_000L && dur > 0L) {
+      if (ticks % 14 == 0 && pos > 5_000L && dur > 0L) {
         viewModel.saveProgress(currentItem.id, pos, dur)
       }
-      delay(500L)
+      delay(350L)
     }
   }
 
-  // Auto-hide seek toast after 850ms.
+  // Auto-hide toast (longer duration for sync status messages).
   LaunchedEffect(seekToastNonce) {
-    if (seekToastText != null) {
-      delay(850L)
+    val msg = seekToastText
+    if (msg != null) {
+      delay(if (msg.length > 14) 2_100L else 900L)
       seekToastText = null
     }
   }
@@ -362,11 +425,11 @@ fun ShortsPlayerScreen(
   fun seekRelative(deltaMs: Long) {
     val dur = exoPlayer.duration.coerceAtLeast(0L)
     val next = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, if (dur > 0L) dur else Long.MAX_VALUE)
+    syncMonitor.markSeekOrTransition()
     exoPlayer.seekTo(next)
     positionMs = next
     val sec = deltaMs / 1000L
-    seekToastText = if (sec > 0) "+${sec} ثانية" else "${sec} ثانية"
-    seekToastNonce++
+    showToast(if (sec > 0) "+${sec} ثانية" else "${sec} ثانية")
   }
 
   val epOverride = uiState.episodeOverrides[currentItem.id]
@@ -614,6 +677,7 @@ fun ShortsPlayerScreen(
           )
           Surface(
             onClick = {
+              syncMonitor.markSeekOrTransition()
               exoPlayer.seekTo(showResumePromptMs)
               exoPlayer.play()
               showResumePromptMs = 0L
@@ -631,6 +695,7 @@ fun ShortsPlayerScreen(
           }
           Surface(
             onClick = {
+              syncMonitor.markSeekOrTransition()
               exoPlayer.seekTo(0L)
               showResumePromptMs = 0L
             },
@@ -667,6 +732,7 @@ fun ShortsPlayerScreen(
           Text(playerError!!, color = TextPrimary, textAlign = TextAlign.Center)
           Button(
             onClick = {
+              pendingSeekAfterReloadMs = positionMs
               useFallbackOrigin = !useFallbackOrigin
               retryTrigger++
             },
@@ -853,6 +919,7 @@ fun ShortsPlayerScreen(
               if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
             }
             QuickChip("+10ث") { seekRelative(10_000L) }
+            QuickChip("مزامنة") { resyncAudioVideoNow(silent = false) }
             Spacer(Modifier.weight(1f))
             Text(
               text = "${ArabicTextUtils.formatTimeMs(positionMs)} / ${ArabicTextUtils.formatTimeMs(durationMs)}",
@@ -864,8 +931,6 @@ fun ShortsPlayerScreen(
         }
 
         // Razor-thin gold scrubber bar.
-        var scrubbing by remember { mutableStateOf(false) }
-        var scrubFraction by remember { mutableFloatStateOf(0f) }
         val sliderVal = if (scrubbing) {
           scrubFraction
         } else if (durationMs > 0L) {
@@ -882,6 +947,7 @@ fun ShortsPlayerScreen(
           onValueChangeFinished = {
             if (durationMs > 0L) {
               val target = (scrubFraction * durationMs).toLong()
+              syncMonitor.markSeekOrTransition()
               exoPlayer.seekTo(target)
               positionMs = target
             }
@@ -913,6 +979,7 @@ fun ShortsPlayerScreen(
         activeEpisode = activeEpisode,
         isExact = epExact,
         onSelectEpisode = { ep ->
+          syncMonitor.markSeekOrTransition()
           exoPlayer.seekTo(ep.startMs)
           exoPlayer.play()
           showResumePromptMs = 0L
@@ -941,6 +1008,91 @@ fun ShortsPlayerScreen(
           .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(14.dp),
       ) {
+        // Audio/Video Sync & Decoder Settings Panel (solves High@L5.1 16-ref hardware drift).
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = ObsidianElevated,
+          border = BorderStroke(1.dp, BorderGold),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text("مزامنة الصوت والصورة", style = MaterialTheme.typography.titleMedium, color = GoldStrong)
+                val activeCodecLabel = when {
+                  syncDiagnostics.decoderName.isBlank() -> "جارٍ تحديد المعالج…"
+                  syncDiagnostics.isSoftwareDecoder -> "دقيق SW (${syncDiagnostics.decoderName})"
+                  else -> "هاردوير HW (${syncDiagnostics.decoderName})"
+                }
+                val streamHint = if (syncDiagnostics.isHighLevel51) " • H.264 L5.1" else ""
+                Text(
+                  text = "$activeCodecLabel$streamHint",
+                  color = TextMuted,
+                  fontSize = 11.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              OutlinedButton(
+                onClick = {
+                  resyncAudioVideoNow(silent = false)
+                  showMoreSheet = false
+                },
+                border = BorderStroke(1.dp, BorderGold),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              ) {
+                Text("مزامنة الآن", color = GoldStrong, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              for (mode in DecoderMode.entries) {
+                val selected = uiState.decoderMode == mode
+                Surface(
+                  onClick = {
+                    if (!selected) {
+                      pendingSeekAfterReloadMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                      if (mode == DecoderMode.HARDWARE) {
+                        CinemaExoPlayerFactory.sessionPreferSoftware = false
+                        forceSoftwareForSession = false
+                      } else if (mode == DecoderMode.SOFTWARE) {
+                        CinemaExoPlayerFactory.sessionPreferSoftware = true
+                        forceSoftwareForSession = true
+                      }
+                      viewModel.setDecoderMode(mode)
+                      showToast("تم اختيار: ${mode.label}")
+                      showMoreSheet = false
+                    }
+                  },
+                  shape = RoundedCornerShape(10.dp),
+                  color = if (selected) GoldPrimary else ObsidianSurface,
+                  border = BorderStroke(1.dp, if (selected) GoldStrong else BorderSubtle),
+                  modifier = Modifier.weight(1f),
+                ) {
+                  Text(
+                    text = mode.label,
+                    color = if (selected) GoldInk else TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                  )
+                }
+              }
+            }
+          }
+        }
+
         Text("مسلسلات مشابهة", style = MaterialTheme.typography.titleMedium, color = GoldStrong)
         LazyVerticalGrid(
           columns = GridCells.Fixed(3),

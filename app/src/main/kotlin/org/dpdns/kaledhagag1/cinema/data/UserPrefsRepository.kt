@@ -11,6 +11,8 @@ import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
+import org.dpdns.kaledhagag1.cinema.player.DecoderMode
+
 private val Context.cinemaDataStore by preferencesDataStore(name = "kaled_cinema_prefs")
 
 class UserPrefsRepository(private val context: Context) {
@@ -19,11 +21,16 @@ class UserPrefsRepository(private val context: Context) {
   private val favKey = stringSetPreferencesKey("favorites_v1")
   private val historyKey = stringPreferencesKey("history_json_v1")
   private val epOverrideKey = stringPreferencesKey("ep_overrides_json_v1")
+  private val decoderModeKey = stringPreferencesKey("decoder_mode_v1")
 
   private val historySerializer = MapSerializer(String.serializer(), WatchProgress.serializer())
   private val epSerializer = MapSerializer(String.serializer(), Int.serializer())
 
   val favorites: Flow<Set<String>> = context.cinemaDataStore.data.map { it[favKey].orEmpty() }
+
+  val decoderMode: Flow<DecoderMode> = context.cinemaDataStore.data.map { prefs ->
+    DecoderMode.fromCode(prefs[decoderModeKey])
+  }
 
   val watchHistory: Flow<Map<String, WatchProgress>> = context.cinemaDataStore.data.map { prefs ->
     val raw = prefs[historyKey].orEmpty()
@@ -88,6 +95,12 @@ class UserPrefsRepository(private val context: Context) {
         .toMutableMap()
       map[seriesId] = clamped
       prefs[epOverrideKey] = json.encodeToString(epSerializer, map)
+    }
+  }
+
+  suspend fun setDecoderMode(mode: DecoderMode) {
+    context.cinemaDataStore.edit { prefs ->
+      prefs[decoderModeKey] = mode.code
     }
   }
 }

@@ -4,7 +4,7 @@
 
 ## تحميل التطبيق (APK)
 
-يمكنك تحميل أحدث نسخة جاهزة للتثبيت مباشرة من صفحة [Releases](../../releases/latest) (`kaled-cinema-v1.0.0.apk` — حجم `2.72 MB`، يدعم Android 8.0 حتى Android 16).
+يمكنك تحميل أحدث نسخة جاهزة للتثبيت مباشرة من صفحة [Releases](../../releases/latest) (`kaled-cinema-v1.1.0.apk` — يدعم Android 8.0 حتى Android 16).
 
 ## المميزات
 

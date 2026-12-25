@@ -25,6 +25,7 @@ import org.dpdns.kaledhagag1.cinema.data.SeriesItem
 import org.dpdns.kaledhagag1.cinema.data.SortOption
 import org.dpdns.kaledhagag1.cinema.data.UserPrefsRepository
 import org.dpdns.kaledhagag1.cinema.data.WatchProgress
+import org.dpdns.kaledhagag1.cinema.player.DecoderMode
 
 data class CinemaUiState(
   val isLoading: Boolean = true,
@@ -42,6 +43,7 @@ data class CinemaUiState(
   val favorites: Set<String> = emptySet(),
   val history: Map<String, WatchProgress> = emptyMap(),
   val episodeOverrides: Map<String, Int> = emptyMap(),
+  val decoderMode: DecoderMode = DecoderMode.AUTO,
   val catalogSource: String = "",
 )
 
@@ -68,14 +70,16 @@ class CinemaViewModel(
 
   private fun observeUserPrefs() {
     viewModelScope.launch {
-      combine(prefs.favorites, prefs.watchHistory, prefs.episodeOverrides) { favs, hist, eps ->
-        Triple(favs, hist, eps)
-      }.collect { (favs, hist, eps) ->
-        _uiState.update { it.copy(favorites = favs, history = hist, episodeOverrides = eps) }
+      combine(prefs.favorites, prefs.watchHistory, prefs.episodeOverrides, prefs.decoderMode) { favs, hist, eps, dec ->
+        Quad(favs, hist, eps, dec)
+      }.collect { (favs, hist, eps, dec) ->
+        _uiState.update { it.copy(favorites = favs, history = hist, episodeOverrides = eps, decoderMode = dec) }
         recomputeDerivedLists()
       }
     }
   }
+
+  private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
   private fun bootstrapCatalog() {
     viewModelScope.launch {
@@ -244,6 +248,13 @@ class CinemaViewModel(
     viewModelScope.launch {
       prefs.setEpisodeOverride(seriesId, count)
       _toastEvents.tryEmit("تم تقسيم المسلسل إلى $count حلقة")
+    }
+  }
+
+  fun setDecoderMode(mode: DecoderMode) {
+    viewModelScope.launch {
+      prefs.setDecoderMode(mode)
+      _toastEvents.tryEmit("وضع معالجة الفيديو: ${mode.label}")
     }
   }
 
