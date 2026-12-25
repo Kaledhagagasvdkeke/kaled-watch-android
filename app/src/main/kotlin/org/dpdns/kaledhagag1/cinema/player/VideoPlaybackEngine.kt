@@ -19,16 +19,22 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.ForwardingRenderer
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
-import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.exoplayer.video.VideoRendererEventListener
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
@@ -49,21 +55,31 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 enum class DecoderMode(val code: String, val label: String, val shortLabel: String) {
-  AUTO("auto", "تلقائي ذكي", "تلقائي"),
-  SOFTWARE("sw", "دقيق (SW)", "SW"),
-  HARDWARE("hw", "سريع (HW)", "HW"),
+  AUTO("auto", "تلقائي (FFmpeg)", "تلقائي"),
+  FFMPEG("ffmpeg", "FFmpeg دقيق", "FFmpeg"),
+  HARDWARE("hw", "هاردوير (HW)", "HW"),
   ;
 
   companion object {
-    fun fromCode(code: String?): DecoderMode = entries.firstOrNull { it.code == code } ?: AUTO
+    fun fromCode(code: String?): DecoderMode = when (code?.lowercase(Locale.US)) {
+      "ffmpeg", "sw" -> FFMPEG
+      "hw" -> HARDWARE
+      else -> AUTO
+    }
   }
+}
+
+enum class SessionDecoderOverride {
+  NONE,
+  FORCE_FFMPEG,
+  FORCE_HARDWARE,
 }
 
 enum class SyncAction {
   NONE,
   ADJUST_AUTO_LEAD,
   MICRO_RESYNC,
-  SWITCH_TO_SOFTWARE,
+  SWITCH_TO_FFMPEG,
   SWITCH_TO_HARDWARE,
 }
 
@@ -74,6 +90,7 @@ data class SyncEvaluation(
 
 data class SyncDiagnostics(
   val decoderName: String = "",
+  val isFfmpegDecoder: Boolean = false,
   val isSoftwareDecoder: Boolean = false,
   val videoCodecs: String = "",
   val isHighLevel50Plus: Boolean = false,
@@ -200,7 +217,7 @@ class ChunkedRangeDataSource(
 
   private fun openChunkWithRetry(spec: DataSpec): Long {
     var lastError: IOException? = null
-    var attemptSpec = spec
+    var attemptSpec = ensureInitialVideoRangeSpec(spec)
     for (attempt in 0 until maxRetriesPerChunk) {
       val candidate = upstreamFactory.createDataSource()
       for (listener in listeners) candidate.addTransferListener(listener)
@@ -256,6 +273,17 @@ class ChunkedRangeDataSource(
   }
 
   companion object {
+    internal fun ensureInitialVideoRangeSpec(spec: DataSpec): DataSpec {
+      if (spec.position != 0L || spec.length != C.LENGTH_UNSET.toLong()) return spec
+      val path = spec.uri.path ?: return spec
+      if (!path.contains("/api/video/")) return spec
+      if (spec.httpRequestHeaders.keys.any { it.equals("Range", ignoreCase = true) }) return spec
+      val headers = LinkedHashMap<String, String>(spec.httpRequestHeaders.size + 1)
+      headers.putAll(spec.httpRequestHeaders)
+      headers["Range"] = "bytes=0-"
+      return spec.buildUpon().setHttpRequestHeaders(headers).build()
+    }
+
     internal fun findHeaderIgnoreCase(headers: Map<String, List<String>>, name: String): String? {
       headers[name]?.firstOrNull()?.let { return it }
       for ((k, v) in headers) {
@@ -499,6 +527,7 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
     }
     return SyncDiagnostics(
       decoderName = dec,
+      isFfmpegDecoder = isFfmpegCodecName(dec),
       isSoftwareDecoder = isSoftwareCodecName(dec),
       videoCodecs = codecs,
       isHighLevel50Plus = isHighLevel50PlusAvc(codecs),
@@ -600,10 +629,15 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
     val frameAgeMs = nowElapsedMs - lastFrameElapsedMs.get()
     val drops = if (nowElapsedMs - lastDropElapsedMs.get() <= 4_000L) recentDroppedFrames.get() else 0
     val processingLagMs = (-lastProcessingEarlyUs.get() / 1000L).coerceAtLeast(0L)
-    val currentlyHardware = !isSoftwareCodecName(activeDecoderName.get().orEmpty())
+    val decName = activeDecoderName.get().orEmpty()
+    val currentlyFfmpeg = isFfmpegCodecName(decName)
+    val currentlySoftware = isSoftwareCodecName(decName)
+    val currentlyHardware = !currentlySoftware
+    val highLevel50Plus = isHighLevel50PlusAvc(activeVideoCodecs.get())
 
-    // Safety valve: if software decoder on a very weak CPU drops >= 22 frames in 4s, switch to HW.
-    if (decoderMode == DecoderMode.AUTO && !currentlyHardware && !alreadySwitchedThisMedia && drops >= 22) {
+    // Safety valve: if FFmpeg/SW drops >= 35 frames in 4s on a very weak CPU for a non-L5 stream, fall back to HW.
+    // Never downgrade High@L5.0/L5.1 (16-ref DPB) to vendor hardware decoders that are known to stall/desync.
+    if (decoderMode == DecoderMode.AUTO && currentlySoftware && !alreadySwitchedThisMedia && !highLevel50Plus && drops >= 35) {
       recentDroppedFrames.set(0)
       lastResyncElapsedMs.set(nowElapsedMs)
       return SyncEvaluation(SyncAction.SWITCH_TO_HARDWARE)
@@ -619,10 +653,21 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
     val effectiveLagMs = maxOf(clockDriftMs, processingLagMs)
 
     // 2. Picture completely frozen while audio continues advancing.
-    val videoFrozenWhileAudioPlays = frames >= 6L && frameAgeMs >= 1_050L && audioAdvancedMs >= 220L
+    val videoFrozenWhileAudioPlays = if (currentlyFfmpeg) {
+      frames >= 6L && frameAgeMs >= 1_800L && audioAdvancedMs >= 400L
+    } else {
+      frames >= 6L && frameAgeMs >= 1_050L && audioAdvancedMs >= 220L
+    }
 
-    // 3. Severe desync -> flush codec immediately (or switch HW -> SW on repeated strikes).
-    if (clockDriftMs >= 650L || videoFrozenWhileAudioPlays || drops >= 14) {
+    // 3. Severe desync -> flush codec immediately (or switch HW -> FFmpeg on repeated strikes).
+    // FFmpeg naturally recovers from isolated CPU hiccups without seeking, so only resync on hard freeze / huge drift.
+    val severeTrigger = if (currentlyFfmpeg) {
+      clockDriftMs >= 1_200L || videoFrozenWhileAudioPlays
+    } else {
+      clockDriftMs >= 650L || videoFrozenWhileAudioPlays || drops >= 14
+    }
+
+    if (severeTrigger) {
       consecutiveLagTicks.set(0)
       consecutiveLeadTicks.set(0)
       recentDroppedFrames.set(0)
@@ -638,12 +683,12 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
         resyncCountInWindow.incrementAndGet()
       }
 
-      val escalateToSw = decoderMode == DecoderMode.AUTO &&
+      val escalateToFfmpeg = decoderMode == DecoderMode.AUTO &&
         !alreadySwitchedThisMedia &&
         currentlyHardware &&
         strikesInWindow >= 2
 
-      return SyncEvaluation(if (escalateToSw) SyncAction.SWITCH_TO_SOFTWARE else SyncAction.MICRO_RESYNC)
+      return SyncEvaluation(if (escalateToFfmpeg) SyncAction.SWITCH_TO_FFMPEG else SyncAction.MICRO_RESYNC)
     }
 
     // 4. Smooth continuous automatic phase-lock for persistent 90ms..649ms video lag (ZERO seek stutter!).
@@ -704,8 +749,10 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
   companion object {
     const val MAX_AUTO_LEAD_MS = 1_500L
 
+    fun isFfmpegCodecName(name: String): Boolean = name.lowercase(Locale.US).contains("ffmpeg")
+
     fun isSoftwareCodecName(name: String): Boolean {
-      val n = name.lowercase()
+      val n = name.lowercase(Locale.US)
       return n.startsWith("c2.android.") ||
         n.startsWith("omx.google.") ||
         n.contains(".sw.") ||
@@ -722,22 +769,42 @@ class AvSyncMonitor : VideoFrameMetadataListener, AnalyticsListener {
       val level = match.groupValues[1].toIntOrNull(16) ?: return false
       return level >= 50
     }
-
-    /** Re-orders an already-sorted decoder list so compliant software codecs are genuinely tried first. */
-    fun prioritizeSoftwareDecoders(decoders: List<MediaCodecInfo>): List<MediaCodecInfo> {
-      val sw = decoders.filter { it.softwareOnly || isSoftwareCodecName(it.name) }
-      if (sw.isEmpty()) return decoders
-      val hw = decoders.filterNot { it.softwareOnly || isSoftwareCodecName(it.name) }
-      return sw + hw
-    }
   }
 }
 
 /**
- * Custom [MediaCodecVideoRenderer] that:
- * 1. Overrides [getDecoderInfos] AFTER `super.getDecoderInfos` (so Media3's format-support sorter
- *    cannot push vendor hardware decoders back in front of `c2.android.avc.decoder` on High@L5.0/L5.1!).
- * 2. Applies live automatic phase-lock lead + optional per-series audio offset with zero pause/stutter.
+ * Wraps multi-threaded ARM64 NEON [FfmpegVideoRenderer] via [ForwardingRenderer] to:
+ * 1. Selectively claim video formats according to [DecoderMode] and [SessionDecoderOverride]
+ *    (handling all `<=1080p` H.264 and all `High@L5.0+` 16-ref B-pyramid streams directly in FFmpeg).
+ * 2. Apply live automatic phase-lock lead + optional per-series audio offset with zero pause/stutter.
+ */
+@UnstableApi
+private class SyncOffsetFfmpegVideoRenderer(
+  private val delegate: Renderer,
+  private val shouldHandleFormat: (Format) -> Boolean,
+  private val audioDelayUsProvider: () -> Long,
+) : ForwardingRenderer(delegate) {
+
+  private val selectiveCapabilities = object : RendererCapabilities by delegate.capabilities {
+    override fun supportsFormat(format: Format): Int {
+      if (!shouldHandleFormat(format)) {
+        return RendererCapabilities.create(C.FORMAT_UNSUPPORTED_TYPE)
+      }
+      return delegate.capabilities.supportsFormat(format)
+    }
+  }
+
+  override fun getCapabilities(): RendererCapabilities = selectiveCapabilities
+
+  override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+    val adjusted = SyncOffsetVideoRenderer.computeAdjustedVideoPositionUs(positionUs, audioDelayUsProvider())
+    super.render(adjusted, elapsedRealtimeUs)
+  }
+}
+
+/**
+ * Hardware [MediaCodecVideoRenderer] fallback/option with live automatic phase-lock lead
+ * and optional per-series audio offset support.
  */
 @UnstableApi
 @Suppress("DEPRECATION")
@@ -750,8 +817,6 @@ class SyncOffsetVideoRenderer(
   eventHandler: Handler,
   eventListener: VideoRendererEventListener,
   maxDroppedFramesToNotify: Int,
-  private val decoderMode: DecoderMode,
-  private val forceSoftware: Boolean,
   private val audioDelayUsProvider: () -> Long,
 ) : MediaCodecVideoRenderer(
   context,
@@ -763,29 +828,6 @@ class SyncOffsetVideoRenderer(
   eventListener,
   maxDroppedFramesToNotify,
 ) {
-  override fun getDecoderInfos(
-    mediaCodecSelector: MediaCodecSelector,
-    format: Format,
-    requiresSecureDecoder: Boolean,
-  ): List<MediaCodecInfo> {
-    val sorted = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
-    if (!format.sampleMimeType.equals(MimeTypes.VIDEO_H264, ignoreCase = true)) return sorted
-
-    val preferSoftware = when (decoderMode) {
-      DecoderMode.SOFTWARE -> true
-      DecoderMode.HARDWARE -> false
-      DecoderMode.AUTO -> forceSoftware ||
-        CinemaExoPlayerFactory.sessionPreferSoftware ||
-        AvSyncMonitor.isHighLevel50PlusAvc(format.codecs)
-    }
-
-    return if (preferSoftware) {
-      AvSyncMonitor.prioritizeSoftwareDecoders(sorted)
-    } else {
-      sorted
-    }
-  }
-
   override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
     val adjusted = computeAdjustedVideoPositionUs(positionUs, audioDelayUsProvider())
     super.render(adjusted, elapsedRealtimeUs)
@@ -813,12 +855,13 @@ class SyncOffsetVideoRenderer(
 }
 
 @UnstableApi
-private class SyncOffsetRenderersFactory(
+private class CinemaRenderersFactory(
   context: Context,
   private val decoderMode: DecoderMode,
-  private val forceSoftware: Boolean,
+  private val sessionOverride: SessionDecoderOverride,
   private val audioDelayUsProvider: () -> Long,
 ) : DefaultRenderersFactory(context) {
+
   override fun buildVideoRenderers(
     context: Context,
     extensionRendererMode: Int,
@@ -829,6 +872,42 @@ private class SyncOffsetRenderersFactory(
     allowedVideoJoiningTimeMs: Long,
     out: ArrayList<Renderer>,
   ) {
+    // Index 0: Multi-threaded ARM64 NEON FFmpeg video renderer (spec-compliant 16-ref H.264 DPB).
+    if (decoderMode != DecoderMode.HARDWARE && sessionOverride != SessionDecoderOverride.FORCE_HARDWARE) {
+      runCatching {
+        if (FfmpegLibrary.isAvailable()) {
+          val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+          val ffmpegRenderer = FfmpegVideoRenderer(
+            allowedVideoJoiningTimeMs,
+            eventHandler,
+            eventListener,
+            MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+            threads,
+            /* numInputBuffers = */ 8,
+            /* numOutputBuffers = */ 6,
+          )
+          out.add(
+            SyncOffsetFfmpegVideoRenderer(
+              delegate = ffmpegRenderer,
+              shouldHandleFormat = { format ->
+                CinemaExoPlayerFactory.shouldUseFfmpegForVideo(
+                  mimeType = format.sampleMimeType,
+                  codecs = format.codecs,
+                  width = format.width,
+                  height = format.height,
+                  frameRate = format.frameRate,
+                  mode = decoderMode,
+                  override = sessionOverride,
+                )
+              },
+              audioDelayUsProvider = audioDelayUsProvider,
+            ),
+          )
+        }
+      }
+    }
+
+    // Index 1: Hardware MediaCodec video renderer (for >1080p HEVC/AV1 or explicit HW mode / fallback).
     out.add(
       SyncOffsetVideoRenderer(
         context = context,
@@ -839,11 +918,37 @@ private class SyncOffsetRenderersFactory(
         eventHandler = eventHandler,
         eventListener = eventListener,
         maxDroppedFramesToNotify = MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
-        decoderMode = decoderMode,
-        forceSoftware = forceSoftware,
         audioDelayUsProvider = audioDelayUsProvider,
       ),
     )
+  }
+
+  override fun buildAudioRenderers(
+    context: Context,
+    extensionRendererMode: Int,
+    mediaCodecSelector: MediaCodecSelector,
+    enableDecoderFallback: Boolean,
+    audioSink: AudioSink,
+    eventHandler: Handler,
+    eventListener: AudioRendererEventListener,
+    out: ArrayList<Renderer>,
+  ) {
+    // Keep zero-overhead Android MediaCodec AAC audio first, with FFmpeg audio fallback for AC-3/DTS/EAC-3/etc.
+    super.buildAudioRenderers(
+      context,
+      extensionRendererMode,
+      mediaCodecSelector,
+      enableDecoderFallback,
+      audioSink,
+      eventHandler,
+      eventListener,
+      out,
+    )
+    runCatching {
+      if (FfmpegLibrary.isAvailable()) {
+        out.add(FfmpegAudioRenderer(eventHandler, eventListener, audioSink))
+      }
+    }
   }
 }
 
@@ -851,24 +956,56 @@ private class SyncOffsetRenderersFactory(
 object CinemaExoPlayerFactory {
 
   /**
-   * Session-wide memory: once the device's hardware decoder proves unable to keep A/V sync on
-   * streams, subsequent opens in AUTO mode start straight on compliant software AVC.
+   * Session-wide memory: if hardware mode ever fails A/V sync during a session,
+   * subsequent opens in AUTO mode stay locked on multi-threaded NEON FFmpeg.
    */
   @Volatile
-  var sessionPreferSoftware: Boolean = false
+  var sessionPreferFfmpeg: Boolean = false
+
+  fun shouldUseFfmpegForVideo(
+    mimeType: String?,
+    codecs: String?,
+    width: Int,
+    height: Int,
+    frameRate: Float,
+    mode: DecoderMode,
+    override: SessionDecoderOverride = SessionDecoderOverride.NONE,
+    preferFfmpegInSession: Boolean = sessionPreferFfmpeg,
+  ): Boolean {
+    if (mimeType.isNullOrBlank() || !mimeType.startsWith("video/", ignoreCase = true)) return false
+    return when (mode) {
+      DecoderMode.HARDWARE -> false
+      DecoderMode.FFMPEG -> true
+      DecoderMode.AUTO -> when (override) {
+        SessionDecoderOverride.FORCE_HARDWARE -> false
+        SessionDecoderOverride.FORCE_FFMPEG -> true
+        SessionDecoderOverride.NONE -> {
+          if (preferFfmpegInSession) return true
+          if (!mimeType.equals(MimeTypes.VIDEO_H264, ignoreCase = true)) return false
+          // Always decode H.264 High@L5.0/L5.1+ (16-ref B-pyramid streams like "الآنسة قدر") with FFmpeg NEON.
+          if (AvSyncMonitor.isHighLevel50PlusAvc(codecs)) return true
+          // Also decode all <=1080p <=35fps H.264 series with FFmpeg NEON for guaranteed lip-sync on every SoC.
+          val longEdge = maxOf(width, height)
+          val reasonableResolution = longEdge <= 0 || longEdge <= 1920
+          val reasonableFps = frameRate <= 0f || frameRate <= 35f
+          reasonableResolution && reasonableFps
+        }
+      }
+    }
+  }
 
   fun create(
     context: Context,
     okHttp: OkHttpClient,
     mode: DecoderMode,
-    forceSoftware: Boolean = false,
+    sessionOverride: SessionDecoderOverride = SessionDecoderOverride.NONE,
     audioDelayUsProvider: () -> Long = { 0L },
     onTimestampSanitized: () -> Unit = {},
   ): ExoPlayer {
-    val renderersFactory = SyncOffsetRenderersFactory(
+    val renderersFactory = CinemaRenderersFactory(
       context = context,
       decoderMode = mode,
-      forceSoftware = forceSoftware,
+      sessionOverride = sessionOverride,
       audioDelayUsProvider = audioDelayUsProvider,
     )
       .forceEnableMediaCodecAsynchronousQueueing()
@@ -876,7 +1013,7 @@ object CinemaExoPlayerFactory {
       .setAllowedVideoJoiningTimeMs(5_000L)
 
     val okHttpFactory = OkHttpDataSource.Factory(okHttp)
-      .setUserAgent("KaledCinemaAndroid/1.3")
+      .setUserAgent("KaledCinemaAndroid/2.0")
     val chunkedDataSourceFactory = ChunkedRangeDataSource.Factory(okHttpFactory)
     val sanitizingExtractors = AutoSyncExtractorsFactory(onTimestampSanitized)
 

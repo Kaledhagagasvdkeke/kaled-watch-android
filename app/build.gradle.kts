@@ -21,8 +21,8 @@ android {
     applicationId = "org.dpdns.kaledhagag1.cinema"
     minSdk = 26
     targetSdk = 36
-    versionCode = 4
-    versionName = "1.3.0"
+    versionCode = 5
+    versionName = "2.0.0"
   }
 
   signingConfigs {
@@ -41,6 +41,10 @@ android {
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      ndk {
+        // Ship ARM64 + ARMv7 native FFmpeg NEON libs for all real Android phones while keeping APK compact.
+        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+      }
       if (keystorePropsFile.exists()) {
         signingConfig = signingConfigs.getByName("release")
       }
@@ -95,11 +99,12 @@ dependencies {
   implementation(libs.androidx.navigation3.runtime)
   implementation(libs.androidx.lifecycle.viewmodel.navigation3)
 
-  // Native Media3 ExoPlayer (hardware MP4 Range streaming + Arabic WebVTT)
+  // Native Media3 ExoPlayer + multi-threaded ARM64 NEON FFmpeg decoder (nextlib-media3ext)
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.ui)
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.media3.datasource.okhttp)
+  implementation(libs.nextlib.media3ext)
 
   // Networking, JSON, Image Caching, Local Persistence
   implementation(libs.okhttp)

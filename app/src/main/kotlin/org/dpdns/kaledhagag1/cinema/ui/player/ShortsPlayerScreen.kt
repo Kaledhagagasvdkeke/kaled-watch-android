@@ -74,6 +74,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -122,6 +123,7 @@ import org.dpdns.kaledhagag1.cinema.data.SeriesItem
 import org.dpdns.kaledhagag1.cinema.player.AvSyncMonitor
 import org.dpdns.kaledhagag1.cinema.player.CinemaExoPlayerFactory
 import org.dpdns.kaledhagag1.cinema.player.DecoderMode
+import org.dpdns.kaledhagag1.cinema.player.SessionDecoderOverride
 import org.dpdns.kaledhagag1.cinema.player.SyncAction
 import org.dpdns.kaledhagag1.cinema.player.SyncDiagnostics
 import org.dpdns.kaledhagag1.cinema.player.SyncOffsetVideoRenderer
@@ -183,7 +185,7 @@ fun ShortsPlayerScreen(
   val syncMonitor = remember { AvSyncMonitor() }
   val audioDelayUsAtom = remember { AtomicLong(0L) }
   var autoLeadMs by remember { mutableLongStateOf(0L) }
-  var forceSoftwareForSession by remember { mutableStateOf(CinemaExoPlayerFactory.sessionPreferSoftware) }
+  var sessionDecoderOverride by remember { mutableStateOf(SessionDecoderOverride.NONE) }
   var alreadySwitchedThisMedia by remember { mutableStateOf(false) }
   var pendingSeekAfterReloadMs by remember { mutableLongStateOf(0L) }
   var syncDiagnostics by remember { mutableStateOf(SyncDiagnostics()) }
@@ -203,13 +205,17 @@ fun ShortsPlayerScreen(
     pushCombinedOffset(savedOffsetMs, 0L)
   }
 
-  // Recreates cleanly if the user switches decoder mode or auto-sync switches HW <-> SW.
-  val exoPlayer = remember(context, uiState.decoderMode, forceSoftwareForSession) {
+  // Recreates cleanly if the user switches decoder mode or auto-sync switches FFmpeg <-> HW.
+  val exoPlayer = remember(context, uiState.decoderMode, sessionDecoderOverride) {
     CinemaExoPlayerFactory.create(
       context = context,
       okHttp = app.api.okHttp,
       mode = uiState.decoderMode,
-      forceSoftware = forceSoftwareForSession && uiState.decoderMode == DecoderMode.AUTO,
+      sessionOverride = if (uiState.decoderMode == DecoderMode.AUTO) {
+        sessionDecoderOverride
+      } else {
+        SessionDecoderOverride.NONE
+      },
       audioDelayUsProvider = { audioDelayUsAtom.get() },
       onTimestampSanitized = { syncMonitor.recordSanitizedTimestampFix() },
     )
@@ -300,6 +306,9 @@ fun ShortsPlayerScreen(
 
   LaunchedEffect(currentItem.id) {
     alreadySwitchedThisMedia = false
+    if (sessionDecoderOverride == SessionDecoderOverride.FORCE_HARDWARE) {
+      sessionDecoderOverride = SessionDecoderOverride.NONE
+    }
   }
 
   // Load new media whenever the settled pager page, player instance (decoder switch), or retry changes.
@@ -429,18 +438,18 @@ fun ShortsPlayerScreen(
             resyncAudioVideoNow(silent = true)
             showToast("تم ضبط تزامن الصورة تلقائياً")
           }
-          SyncAction.SWITCH_TO_SOFTWARE -> {
+          SyncAction.SWITCH_TO_FFMPEG -> {
             alreadySwitchedThisMedia = true
-            CinemaExoPlayerFactory.sessionPreferSoftware = true
+            CinemaExoPlayerFactory.sessionPreferFfmpeg = true
             pendingSeekAfterReloadMs = pos
-            forceSoftwareForSession = true
-            showToast("تم تفعيل المعالج الدقيق (SW) تلقائياً")
+            sessionDecoderOverride = SessionDecoderOverride.FORCE_FFMPEG
+            showToast("تم تفعيل محرك FFmpeg الدقيق تلقائياً")
           }
           SyncAction.SWITCH_TO_HARDWARE -> {
             alreadySwitchedThisMedia = true
-            CinemaExoPlayerFactory.sessionPreferSoftware = false
+            CinemaExoPlayerFactory.sessionPreferFfmpeg = false
             pendingSeekAfterReloadMs = pos
-            forceSoftwareForSession = false
+            sessionDecoderOverride = SessionDecoderOverride.FORCE_HARDWARE
             showToast("تم التبديل لمعالج الهاردوير (HW)")
           }
           SyncAction.NONE -> Unit
@@ -513,41 +522,47 @@ fun ShortsPlayerScreen(
         )
 
         if (isSettledPage) {
-          AndroidView(
-            factory = { ctx ->
-              PlayerView(ctx).apply {
-                useController = false
-                keepScreenOn = true
-                layoutParams = ViewGroup.LayoutParams(
-                  ViewGroup.LayoutParams.MATCH_PARENT,
-                  ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-                subtitleView?.apply {
-                  setStyle(
-                    CaptionStyleCompat(
-                      AndroidColor.WHITE,
-                      AndroidColor.argb(215, 9, 11, 16),
-                      AndroidColor.TRANSPARENT,
-                      CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                      AndroidColor.BLACK,
-                      null,
-                    ),
+          // Key by exoPlayer so switching FFmpeg <-> HW gets a brand-new SurfaceView with zero ANativeWindow collision.
+          key(exoPlayer) {
+            AndroidView(
+              factory = { ctx ->
+                PlayerView(ctx).apply {
+                  useController = false
+                  keepScreenOn = true
+                  layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                   )
-                  setBottomPaddingFraction(0.24f)
+                  subtitleView?.apply {
+                    setStyle(
+                      CaptionStyleCompat(
+                        AndroidColor.WHITE,
+                        AndroidColor.argb(215, 9, 11, 16),
+                        AndroidColor.TRANSPARENT,
+                        CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                        AndroidColor.BLACK,
+                        null,
+                      ),
+                    )
+                    setBottomPaddingFraction(0.24f)
+                  }
                 }
-              }
-            },
-            update = { view ->
-              if (view.player !== exoPlayer) view.player = exoPlayer
-              view.resizeMode = if (fillScreen) {
-                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-              } else {
-                AspectRatioFrameLayout.RESIZE_MODE_FIT
-              }
-              view.keepScreenOn = isPlaying
-            },
-            modifier = Modifier.fillMaxSize(),
-          )
+              },
+              update = { view ->
+                if (view.player !== exoPlayer) view.player = exoPlayer
+                view.resizeMode = if (fillScreen) {
+                  AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                } else {
+                  AspectRatioFrameLayout.RESIZE_MODE_FIT
+                }
+                view.keepScreenOn = isPlaying
+              },
+              onRelease = { view ->
+                view.player = null
+              },
+              modifier = Modifier.fillMaxSize(),
+            )
+          }
 
           // Gesture layer: tap play/pause, double-tap ±10s, long-press 2× turbo speed.
           Box(
@@ -1097,7 +1112,8 @@ fun ShortsPlayerScreen(
                 Text("مزامنة الصوت والصورة", style = MaterialTheme.typography.titleMedium, color = GoldStrong)
                 val activeCodecLabel = when {
                   syncDiagnostics.decoderName.isBlank() -> "جارٍ تحديد المعالج…"
-                  syncDiagnostics.isSoftwareDecoder -> "دقيق SW (${syncDiagnostics.decoderName})"
+                  syncDiagnostics.isFfmpegDecoder -> "محرك FFmpeg NEON (${syncDiagnostics.decoderName})"
+                  syncDiagnostics.isSoftwareDecoder -> "معالج برمجي (${syncDiagnostics.decoderName})"
                   else -> "هاردوير HW (${syncDiagnostics.decoderName})"
                 }
                 val streamHint = if (syncDiagnostics.isHighLevel50Plus) " • H.264 L5" else ""
@@ -1145,12 +1161,11 @@ fun ShortsPlayerScreen(
                   onClick = {
                     if (!selected) {
                       pendingSeekAfterReloadMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                      sessionDecoderOverride = SessionDecoderOverride.NONE
                       if (mode == DecoderMode.HARDWARE) {
-                        CinemaExoPlayerFactory.sessionPreferSoftware = false
-                        forceSoftwareForSession = false
-                      } else if (mode == DecoderMode.SOFTWARE) {
-                        CinemaExoPlayerFactory.sessionPreferSoftware = true
-                        forceSoftwareForSession = true
+                        CinemaExoPlayerFactory.sessionPreferFfmpeg = false
+                      } else if (mode == DecoderMode.FFMPEG) {
+                        CinemaExoPlayerFactory.sessionPreferFfmpeg = true
                       }
                       viewModel.setDecoderMode(mode)
                       showToast("تم اختيار: ${mode.label}")

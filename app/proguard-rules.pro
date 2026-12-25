@@ -23,3 +23,12 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# Keep NextLib FFmpeg JNI native bindings and Media3 decoder buffers
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.** { *; }
+-keep class androidx.media3.decoder.VideoDecoderOutputBuffer { *; }
+-keep class androidx.media3.decoder.SimpleDecoderOutputBuffer { *; }
+-dontwarn io.github.anilbeesetti.nextlib.**
