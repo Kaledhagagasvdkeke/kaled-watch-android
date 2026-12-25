@@ -182,6 +182,7 @@ fun ShortsPlayerScreen(
 
   val syncMonitor = remember { AvSyncMonitor() }
   val audioDelayUsAtom = remember { AtomicLong(0L) }
+  var autoLeadMs by remember { mutableLongStateOf(0L) }
   var forceSoftwareForSession by remember { mutableStateOf(CinemaExoPlayerFactory.sessionPreferSoftware) }
   var alreadySwitchedThisMedia by remember { mutableStateOf(false) }
   var pendingSeekAfterReloadMs by remember { mutableLongStateOf(0L) }
@@ -191,12 +192,18 @@ fun ShortsPlayerScreen(
   val savedOffsetMs = uiState.audioOffsetsMs[currentItem.id] ?: 0L
   var localAudioOffsetMs by remember(currentItem.id) { mutableLongStateOf(savedOffsetMs) }
 
-  LaunchedEffect(currentItem.id, savedOffsetMs) {
-    localAudioOffsetMs = savedOffsetMs
-    audioDelayUsAtom.set(savedOffsetMs * 1000L)
+  fun pushCombinedOffset(userMs: Long, leadMs: Long) {
+    val totalMs = SyncOffsetVideoRenderer.clampOffsetMs(userMs + leadMs)
+    audioDelayUsAtom.set(totalMs * 1000L)
   }
 
-  // Recreates cleanly if the user switches decoder mode or auto-sync upgrades HW -> SW on High@L5.1 lag.
+  LaunchedEffect(currentItem.id, savedOffsetMs) {
+    localAudioOffsetMs = savedOffsetMs
+    autoLeadMs = 0L
+    pushCombinedOffset(savedOffsetMs, 0L)
+  }
+
+  // Recreates cleanly if the user switches decoder mode or auto-sync switches HW <-> SW.
   val exoPlayer = remember(context, uiState.decoderMode, forceSoftwareForSession) {
     CinemaExoPlayerFactory.create(
       context = context,
@@ -204,6 +211,7 @@ fun ShortsPlayerScreen(
       mode = uiState.decoderMode,
       forceSoftware = forceSoftwareForSession && uiState.decoderMode == DecoderMode.AUTO,
       audioDelayUsProvider = { audioDelayUsAtom.get() },
+      onTimestampSanitized = { syncMonitor.recordSanitizedTimestampFix() },
     )
   }
 
@@ -382,14 +390,14 @@ fun ShortsPlayerScreen(
     val rounded = ((nextMs / 100.0).roundToLong() * 100L)
     val clamped = SyncOffsetVideoRenderer.clampOffsetMs(rounded)
     localAudioOffsetMs = clamped
-    audioDelayUsAtom.set(clamped * 1000L)
+    pushCombinedOffset(clamped, autoLeadMs)
     syncMonitor.markSeekOrTransition()
     if (persist) {
       viewModel.setAudioOffsetMs(currentItem.id, clamped)
     }
   }
 
-  // Periodic position poll, live A/V drift watchdog (350ms), and watch history persistence (~5s).
+  // Periodic position poll, continuous automatic phase-lock (300ms), and watch history persistence (~5s).
   LaunchedEffect(exoPlayer, currentItem.id, uiState.decoderMode) {
     var ticks = 0
     while (true) {
@@ -398,18 +406,25 @@ fun ShortsPlayerScreen(
       positionMs = pos
       if (dur > 0L) durationMs = dur
 
-      syncDiagnostics = syncMonitor.diagnostics(pos)
+      syncDiagnostics = syncMonitor.diagnostics(pos, autoLeadMs)
 
       if (!scrubbing && playerError == null) {
-        val action = syncMonitor.evaluate(
+        val eval = syncMonitor.evaluate(
           audioPosMs = pos,
           isPlaying = exoPlayer.isPlaying,
           isReady = exoPlayer.playbackState == Player.STATE_READY,
           decoderMode = uiState.decoderMode,
           alreadySwitchedThisMedia = alreadySwitchedThisMedia,
-          userAudioDelayMs = audioDelayUsAtom.get() / 1000L,
+          userAudioDelayMs = localAudioOffsetMs,
+          currentAutoLeadMs = autoLeadMs,
         )
-        when (action) {
+        when (eval.action) {
+          SyncAction.ADJUST_AUTO_LEAD -> {
+            // Completely silent, smooth automatic phase-lock without seeking or interrupting playback!
+            val nextLead = (autoLeadMs + eval.autoLeadDeltaMs).coerceIn(0L, AvSyncMonitor.MAX_AUTO_LEAD_MS)
+            autoLeadMs = nextLead
+            pushCombinedOffset(localAudioOffsetMs, nextLead)
+          }
           SyncAction.MICRO_RESYNC -> {
             resyncAudioVideoNow(silent = true)
             showToast("تم ضبط تزامن الصورة تلقائياً")
@@ -419,7 +434,7 @@ fun ShortsPlayerScreen(
             CinemaExoPlayerFactory.sessionPreferSoftware = true
             pendingSeekAfterReloadMs = pos
             forceSoftwareForSession = true
-            showToast("تم التبديل لوضع المزامنة الدقيقة (SW)")
+            showToast("تم تفعيل المعالج الدقيق (SW) تلقائياً")
           }
           SyncAction.SWITCH_TO_HARDWARE -> {
             alreadySwitchedThisMedia = true
@@ -433,10 +448,10 @@ fun ShortsPlayerScreen(
       }
 
       ticks++
-      if (ticks % 14 == 0 && pos > 5_000L && dur > 0L) {
+      if (ticks % 16 == 0 && pos > 5_000L && dur > 0L) {
         viewModel.saveProgress(currentItem.id, pos, dur)
       }
-      delay(350L)
+      delay(300L)
     }
   }
 
@@ -966,16 +981,18 @@ fun ShortsPlayerScreen(
           }
         }
 
-        // Live non-blocking Audio/Video Sync Offset panel (works in real time without pausing video).
+        // Live non-blocking Audio/Video Sync Offset panel (automatic sync is always active by default).
         if (showSyncBar) {
           LiveAudioSyncCard(
             offsetMs = localAudioOffsetMs,
+            autoLeadMs = autoLeadMs,
             onStepMs = { delta -> updateSeriesAudioOffset(localAudioOffsetMs + delta, persist = true) },
             onSliderChange = { ms -> updateSeriesAudioOffset(ms, persist = false) },
             onSliderFinished = { viewModel.setAudioOffsetMs(currentItem.id, localAudioOffsetMs) },
             onReset = {
+              autoLeadMs = 0L
               updateSeriesAudioOffset(0L, persist = true)
-              showToast("تمت إعادة التوقيت إلى 0.0 ث")
+              showToast("تمت إعادة التوقيت إلى 0.0 ث (الوضع التلقائي)")
             },
             onResyncFlush = { resyncAudioVideoNow(silent = false) },
             onClose = { showSyncBar = false },
@@ -1083,12 +1100,17 @@ fun ShortsPlayerScreen(
                   syncDiagnostics.isSoftwareDecoder -> "دقيق SW (${syncDiagnostics.decoderName})"
                   else -> "هاردوير HW (${syncDiagnostics.decoderName})"
                 }
-                val streamHint = if (syncDiagnostics.isHighLevel51) " • H.264 L5.1" else ""
+                val streamHint = if (syncDiagnostics.isHighLevel50Plus) " • H.264 L5" else ""
+                val autoHint = if (syncDiagnostics.autoLeadMs > 0L) {
+                  " • تصحيح تلقائي ${SyncOffsetVideoRenderer.formatOffsetArabic(syncDiagnostics.autoLeadMs)}"
+                } else {
+                  " • مزامنة تلقائية نشطة"
+                }
                 Text(
-                  text = "$activeCodecLabel$streamHint",
+                  text = "$activeCodecLabel$streamHint$autoHint",
                   color = TextMuted,
                   fontSize = 11.sp,
-                  maxLines = 1,
+                  maxLines = 2,
                   overflow = TextOverflow.Ellipsis,
                 )
               }
@@ -1376,6 +1398,7 @@ private fun ShortsRailButton(
 @Composable
 private fun LiveAudioSyncCard(
   offsetMs: Long,
+  autoLeadMs: Long,
   onStepMs: (Long) -> Unit,
   onSliderChange: (Long) -> Unit,
   onSliderFinished: () -> Unit,
@@ -1399,14 +1422,19 @@ private fun LiveAudioSyncCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Column(modifier = Modifier.weight(1f)) {
+          val autoTag = if (autoLeadMs > 0L) {
+            " • تلقائي ${SyncOffsetVideoRenderer.formatOffsetArabic(autoLeadMs)}"
+          } else {
+            " • تلقائي نشط ✓"
+          }
           Text(
-            text = "ضبط توقيت الصوت (${SyncOffsetVideoRenderer.formatOffsetArabic(offsetMs)})",
+            text = "تزامن الصوت (${SyncOffsetVideoRenderer.formatOffsetArabic(offsetMs)})$autoTag",
             color = GoldStrong,
-            fontSize = 13.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.ExtraBold,
           )
           Text(
-            text = "الصوت سابق الصورة؟ اضغط (+) لتأخير الصوت — يُحفظ تلقائياً لهذا المسلسل",
+            text = "المزامنة التلقائية شغالة دائماً — ويمكنك الضبط اليدوي لو الملف نفسه فيه فرق مدمج",
             color = TextMuted,
             fontSize = 10.sp,
           )

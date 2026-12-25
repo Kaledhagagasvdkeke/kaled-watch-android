@@ -4,7 +4,7 @@
 
 ## تحميل التطبيق (APK)
 
-يمكنك تحميل أحدث نسخة جاهزة للتثبيت مباشرة من صفحة [Releases](../../releases/latest) (`kaled-cinema-v1.2.0.apk` — يدعم Android 8.0 حتى Android 16).
+يمكنك تحميل أحدث نسخة جاهزة للتثبيت مباشرة من صفحة [Releases](../../releases/latest) (`kaled-cinema-v1.3.0.apk` — يدعم Android 8.0 حتى Android 16).
 
 ## المميزات
 
