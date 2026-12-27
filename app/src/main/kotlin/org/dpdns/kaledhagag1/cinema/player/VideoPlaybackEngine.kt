@@ -13,6 +13,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.HttpUtil
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -230,6 +231,10 @@ class ChunkedRangeDataSource(
       } catch (io: IOException) {
         lastError = io
         runCatching { candidate.close() }
+        // Fail fast on HTTP 429 (Google Drive quota exceeded) or 404 — retrying wastes bandwidth & delays fallback.
+        if (isNonRetryableHttpError(io)) {
+          throw io
+        }
         if (attempt + 1 < maxRetriesPerChunk) {
           if (attempt == maxRetriesPerChunk - 2) {
             val alt = alternateOriginUri(attemptSpec.uri)
@@ -290,6 +295,41 @@ class ChunkedRangeDataSource(
         if (k.equals(name, ignoreCase = true)) return v.firstOrNull()
       }
       return null
+    }
+
+    internal fun isNonRetryableResponseCode(responseCode: Int): Boolean =
+      responseCode == 429 || responseCode == 404 || responseCode == 403
+
+    internal fun isDriveQuotaResponse(responseCode: Int, headers: Map<String, List<String>>): Boolean {
+      if (responseCode == 429) return true
+      val driveErr = findHeaderIgnoreCase(headers, "X-Drive-Error")
+      return driveErr?.contains("quota", ignoreCase = true) == true
+    }
+
+    internal fun isNonRetryableHttpError(error: Throwable?): Boolean {
+      var cur = error
+      var depth = 0
+      while (cur != null && depth < 12) {
+        if (cur is HttpDataSource.InvalidResponseCodeException) {
+          return isNonRetryableResponseCode(cur.responseCode)
+        }
+        cur = cur.cause
+        depth++
+      }
+      return false
+    }
+
+    internal fun isDriveQuotaHttpError(error: Throwable?): Boolean {
+      var cur = error
+      var depth = 0
+      while (cur != null && depth < 12) {
+        if (cur is HttpDataSource.InvalidResponseCodeException) {
+          if (isDriveQuotaResponse(cur.responseCode, cur.headerFields)) return true
+        }
+        cur = cur.cause
+        depth++
+      }
+      return false
     }
 
     internal fun alternateOriginUri(uri: Uri): Uri {

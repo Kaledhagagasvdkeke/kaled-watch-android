@@ -262,6 +262,19 @@ class PlaybackEngineTest {
   }
 
   @Test
+  fun chunkedDataSource_detectsHttp429DriveQuotaAndFailsFast() {
+    assertTrue(ChunkedRangeDataSource.isDriveQuotaResponse(429, emptyMap()))
+    assertTrue(ChunkedRangeDataSource.isDriveQuotaResponse(502, mapOf("x-drive-error" to listOf("quota_exceeded"))))
+    assertFalse(ChunkedRangeDataSource.isDriveQuotaResponse(503, emptyMap()))
+
+    assertTrue(ChunkedRangeDataSource.isNonRetryableResponseCode(429))
+    assertTrue(ChunkedRangeDataSource.isNonRetryableResponseCode(404))
+    assertTrue(ChunkedRangeDataSource.isNonRetryableResponseCode(403))
+    assertFalse(ChunkedRangeDataSource.isNonRetryableResponseCode(503))
+    assertFalse(ChunkedRangeDataSource.isNonRetryableResponseCode(500))
+  }
+
+  @Test
   fun syncOffsetVideoRenderer_computesClampedAdjustedPositionsAndLabels() {
     assertEquals(11_500_000L, SyncOffsetVideoRenderer.computeAdjustedVideoPositionUs(10_000_000L, 1_500_000L))
     assertEquals(8_500_000L, SyncOffsetVideoRenderer.computeAdjustedVideoPositionUs(10_000_000L, -1_500_000L))

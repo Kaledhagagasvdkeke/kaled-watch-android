@@ -22,6 +22,9 @@ class CinemaApi(private val context: Context) {
     fun posterUrl(id: String, width: Int = 480): String =
       "https://drive.google.com/thumbnail?id=$id&sz=w$width"
 
+    fun drivePreviewUrl(id: String): String =
+      "https://drive.google.com/file/d/$id/preview"
+
     fun shareUrl(id: String): String = "$PRIMARY_ORIGIN/?v=$id"
   }
 

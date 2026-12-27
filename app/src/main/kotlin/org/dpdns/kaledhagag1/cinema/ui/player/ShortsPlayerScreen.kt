@@ -1,9 +1,16 @@
 package org.dpdns.kaledhagag1.cinema.ui.player
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -121,6 +128,7 @@ import org.dpdns.kaledhagag1.cinema.data.CinemaApi
 import org.dpdns.kaledhagag1.cinema.data.EpisodeSlot
 import org.dpdns.kaledhagag1.cinema.data.SeriesItem
 import org.dpdns.kaledhagag1.cinema.player.AvSyncMonitor
+import org.dpdns.kaledhagag1.cinema.player.ChunkedRangeDataSource
 import org.dpdns.kaledhagag1.cinema.player.CinemaExoPlayerFactory
 import org.dpdns.kaledhagag1.cinema.player.DecoderMode
 import org.dpdns.kaledhagag1.cinema.player.SessionDecoderOverride
@@ -242,6 +250,8 @@ fun ShortsPlayerScreen(
   var showUnlockPill by remember { mutableStateOf(true) }
   var retryTrigger by remember { mutableIntStateOf(0) }
   var useFallbackOrigin by remember { mutableStateOf(false) }
+  var useDrivePreviewFallback by remember(currentItem.id) { mutableStateOf(false) }
+  var allowAutoDriveFallback by remember(currentItem.id) { mutableStateOf(true) }
 
   val currentSpeed = if (isHoldingTurbo) 2.0f else SPEED_STEPS[speedIndex]
 
@@ -261,14 +271,37 @@ fun ShortsPlayerScreen(
       }
 
       override fun onPlayerError(error: PlaybackException) {
-        if (!useFallbackOrigin) {
+        val isDriveQuota = ChunkedRangeDataSource.isDriveQuotaHttpError(error)
+        if (isDriveQuota && allowAutoDriveFallback) {
+          // Google Drive daily raw-download quota exceeded -> switch immediately with zero clicks!
+          isBuffering = false
+          playerError = null
+          exoPlayer.stop()
+          useDrivePreviewFallback = true
+          seekToastText = "تم التحويل تلقائياً لمشغّل Drive الاحتياطي"
+          seekToastNonce++
+          return
+        }
+        if (!useFallbackOrigin && !isDriveQuota) {
           // Automatic transparent fallback to pages.dev origin on network hiccup.
           pendingSeekAfterReloadMs = exoPlayer.currentPosition.coerceAtLeast(0L)
           useFallbackOrigin = true
           retryTrigger++
+        } else if (allowAutoDriveFallback) {
+          // Both direct origins failed -> seamless automatic fallback to built-in Drive Preview player!
+          isBuffering = false
+          playerError = null
+          exoPlayer.stop()
+          useDrivePreviewFallback = true
+          seekToastText = "تم التشغيل تلقائياً عبر مشغّل Drive الاحتياطي"
+          seekToastNonce++
         } else {
           isBuffering = false
-          playerError = "تعذر البث المباشر الآن (${error.errorCodeName}). تأكد من الاتصال واضغط إعادة المحاولة."
+          playerError = if (isDriveQuota) {
+            "وصل ملف Google Drive للحد اليومي مؤقتاً. اضغط للتشغيل بمشغّل Drive الاحتياطي."
+          } else {
+            "تعذر البث المباشر الآن (${error.errorCodeName}). يمكنك المحاولة مجدداً أو استخدام مشغّل Drive الاحتياطي."
+          }
         }
       }
     }
@@ -312,7 +345,13 @@ fun ShortsPlayerScreen(
   }
 
   // Load new media whenever the settled pager page, player instance (decoder switch), or retry changes.
-  LaunchedEffect(exoPlayer, currentItem.id, retryTrigger) {
+  LaunchedEffect(exoPlayer, currentItem.id, retryTrigger, useDrivePreviewFallback) {
+    if (useDrivePreviewFallback) {
+      exoPlayer.stop()
+      isBuffering = false
+      playerError = null
+      return@LaunchedEffect
+    }
     playerError = null
     isBuffering = true
     val resumeAtMs = pendingSeekAfterReloadMs.coerceAtLeast(0L)
@@ -521,7 +560,7 @@ fun ShortsPlayerScreen(
           modifier = Modifier.fillMaxSize(),
         )
 
-        if (isSettledPage) {
+        if (isSettledPage && !useDrivePreviewFallback) {
           // Key by exoPlayer so switching FFmpeg <-> HW gets a brand-new SurfaceView with zero ANativeWindow collision.
           key(exoPlayer) {
             AndroidView(
@@ -599,7 +638,41 @@ fun ShortsPlayerScreen(
       }
     }
 
+    // When direct Drive download hits Google's daily quota, seamlessly display official Drive preview inside the app!
+    if (useDrivePreviewFallback) {
+      DrivePreviewFallbackOverlay(
+        item = currentItem,
+        isFavorite = isFavorite,
+        hasMultiple = playlist.size > 1,
+        onClose = onClose,
+        onRetryDirect = {
+          allowAutoDriveFallback = false
+          useFallbackOrigin = false
+          useDrivePreviewFallback = false
+          retryTrigger++
+        },
+        onPrev = {
+          val prev = (pagerState.currentPage - 1 + playlist.size) % playlist.size
+          scope.launch { pagerState.animateScrollToPage(prev) }
+        },
+        onNext = {
+          val next = (pagerState.currentPage + 1) % playlist.size
+          scope.launch { pagerState.animateScrollToPage(next) }
+        },
+        onToggleFavorite = { viewModel.toggleFavorite(currentItem.id) },
+        onShare = {
+          val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, currentItem.title)
+            putExtra(Intent.EXTRA_TEXT, "شاهد «${currentItem.title}» على سينما خالد:\n${CinemaApi.shareUrl(currentItem.id)}")
+          }
+          context.startActivity(Intent.createChooser(intent, "مشاركة المسلسل"))
+        },
+      )
+    }
+
     // Bottom dark gradient for crisp readability over video.
+    if (!useDrivePreviewFallback) {
     Box(
       modifier = Modifier
         .fillMaxWidth()
@@ -787,17 +860,30 @@ fun ShortsPlayerScreen(
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
           Text(playerError!!, color = TextPrimary, textAlign = TextAlign.Center)
-          Button(
-            onClick = {
-              pendingSeekAfterReloadMs = positionMs
-              useFallbackOrigin = !useFallbackOrigin
-              retryTrigger++
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = GoldInk),
-          ) {
-            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("إعادة المحاولة")
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+              onClick = {
+                playerError = null
+                useDrivePreviewFallback = true
+              },
+              colors = ButtonDefaults.buttonColors(containerColor = GoldPrimary, contentColor = GoldInk),
+            ) {
+              Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(Modifier.width(4.dp))
+              Text("مشغّل Drive الاحتياطي")
+            }
+            OutlinedButton(
+              onClick = {
+                pendingSeekAfterReloadMs = positionMs
+                useFallbackOrigin = !useFallbackOrigin
+                retryTrigger++
+              },
+              border = BorderStroke(1.dp, BorderGold),
+            ) {
+              Icon(Icons.Rounded.Refresh, contentDescription = null, tint = GoldStrong, modifier = Modifier.size(18.dp))
+              Spacer(Modifier.width(4.dp))
+              Text("إعادة", color = GoldStrong)
+            }
           }
         }
       }
@@ -1048,6 +1134,7 @@ fun ShortsPlayerScreen(
         )
       }
     }
+    } // end if (!useDrivePreviewFallback)
   }
 
   // Episodes Bottom Sheet.
@@ -1545,5 +1632,173 @@ private fun QuickChip(label: String, highlighted: Boolean = false, onClick: () -
       fontWeight = if (highlighted) FontWeight.ExtraBold else FontWeight.Bold,
       modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
     )
+  }
+}
+
+private fun isAllowedDrivePreviewHost(host: String?): Boolean {
+  val h = host?.lowercase() ?: return false
+  return h == "drive.google.com" ||
+    h == "docs.google.com" ||
+    h == "youtube.googleapis.com" ||
+    h == "www.youtube.com" ||
+    h == "www.youtube-nocookie.com" ||
+    h.endsWith(".google.com") ||
+    h.endsWith(".googleusercontent.com") ||
+    h.endsWith(".googlevideo.com") ||
+    h.endsWith(".gstatic.com") ||
+    h.endsWith(".googleapis.com")
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun DrivePreviewFallbackOverlay(
+  item: SeriesItem,
+  isFavorite: Boolean,
+  hasMultiple: Boolean,
+  onClose: () -> Unit,
+  onRetryDirect: () -> Unit,
+  onPrev: () -> Unit,
+  onNext: () -> Unit,
+  onToggleFavorite: () -> Unit,
+  onShare: () -> Unit,
+) {
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val previewUrl = remember(item.id) { CinemaApi.drivePreviewUrl(item.id) }
+  var webViewRef by remember(item.id) { mutableStateOf<WebView?>(null) }
+
+  DisposableEffect(lifecycleOwner, webViewRef) {
+    val obs = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_PAUSE -> webViewRef?.onPause()
+        Lifecycle.Event.ON_RESUME -> webViewRef?.onResume()
+        else -> Unit
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(obs)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(obs)
+    }
+  }
+
+  Column(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(Color.Black),
+  ) {
+    // Sleek top bar above the Drive video frame so Drive's player buttons are never occluded.
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(Color(0xF5090B10))
+        .statusBarsPadding()
+        .padding(horizontal = 10.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      IconButton(
+        onClick = onClose,
+        modifier = Modifier
+          .size(38.dp)
+          .clip(CircleShape)
+          .background(Color(0x26FFFFFF)),
+      ) {
+        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "رجوع", tint = Color.White)
+      }
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = item.title,
+          color = Color.White,
+          fontSize = 14.sp,
+          fontWeight = FontWeight.ExtraBold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = "مشغّل Drive التلقائي • حد التحميل المؤقت",
+          color = GoldStrong,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+        )
+      }
+      Surface(
+        onClick = onRetryDirect,
+        color = Color(0x26E6B84C),
+        border = BorderStroke(1.dp, BorderGold),
+        shape = RoundedCornerShape(999.dp),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Icon(Icons.Rounded.Refresh, contentDescription = null, tint = GoldStrong, modifier = Modifier.size(14.dp))
+          Text("المباشر", color = GoldStrong, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+        }
+      }
+    }
+
+    // In-app Google Drive official preview player (keyed by item.id so audio always resets cleanly on swipe).
+    key(item.id) {
+      AndroidView(
+        factory = { ctx ->
+          WebView(ctx).apply {
+            layoutParams = ViewGroup.LayoutParams(
+              ViewGroup.LayoutParams.MATCH_PARENT,
+              ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(AndroidColor.BLACK)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.loadWithOverviewMode = true
+            settings.useWideViewPort = true
+            settings.setSupportMultipleWindows(false)
+            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
+            webChromeClient = WebChromeClient()
+            webViewClient = object : WebViewClient() {
+              override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val u = request?.url ?: return true
+                if (u.scheme == "https" && isAllowedDrivePreviewHost(u.host)) return false
+                return true
+              }
+            }
+            webViewRef = this
+            loadUrl(previewUrl)
+          }
+        },
+        onRelease = { view ->
+          if (webViewRef === view) webViewRef = null
+          runCatching {
+            view.onPause()
+            view.stopLoading()
+            view.loadUrl("about:blank")
+            view.destroy()
+          }
+        },
+        modifier = Modifier
+          .fillMaxWidth()
+          .weight(1f),
+      )
+    }
+
+    // Compact bottom action bar for effortless series switching, favorites, and sharing.
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(Color(0xF5090B10))
+        .navigationBarsPadding()
+        .padding(horizontal = 12.dp, vertical = 8.dp),
+      horizontalArrangement = Arrangement.SpaceEvenly,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      if (hasMultiple) {
+        QuickChip("↑ السابق") { onPrev() }
+        QuickChip("↓ التالي", highlighted = true) { onNext() }
+      }
+      QuickChip(if (isFavorite) "♥ مفضلة" else "♡ مفضلة", highlighted = isFavorite) { onToggleFavorite() }
+      QuickChip("مشاركة") { onShare() }
+    }
   }
 }
